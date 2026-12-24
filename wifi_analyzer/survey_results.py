@@ -30,7 +30,9 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
+    QSplitter,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -39,7 +41,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import analysis as an
-from . import export, report
+from . import export, report, theme
 from . import heatmap as hm
 from . import survey_model as sm
 
@@ -48,7 +50,11 @@ if TYPE_CHECKING:
 
 GRID = 8
 DEBOUNCE_MS = 350
-PRIVACY_HINT = "Reports hold real network names and addresses. Masking is off by default."
+PRIVACY_HINT = (
+    "Reports hold real network names and addresses. Masking is off by default. It covers "
+    "SSIDs, BSSIDs and AP names; it does not cover text inside the floor-plan picture, the "
+    "times of the points or the size of the plan."
+)
 DEFAULTS_HINT = (
     "Profile numbers are this project's choices, not a standard. Edit any (it becomes "
     "Custom); the survey file keeps them."
@@ -56,11 +62,9 @@ DEFAULTS_HINT = (
 
 
 def _label(text: str, muted: bool = False, wrap: bool = False) -> QLabel:
-    lab = QLabel(text)
+    lab = theme.MutedLabel(text) if muted else QLabel(text)
     lab.setTextFormat(Qt.TextFormat.PlainText)
     lab.setWordWrap(wrap)
-    if muted:
-        lab.setEnabled(False)
     return lab
 
 
@@ -137,6 +141,14 @@ class ResultsPanel(QWidget):
             self.profile_box.addItem(name, name)
         self.profile_box.currentIndexChanged.connect(self._on_profile)
         top.addWidget(self.profile_box)
+        self.btn_edit = QPushButton("Edit thresholds")
+        self.btn_edit.setCheckable(True)
+        self.btn_edit.setToolTip(
+            "Show the four numbers of the requirement. They are hidden by default so that the "
+            "findings have room at a small window; the rules are in the table anyway"
+        )
+        self.btn_edit.toggled.connect(lambda on: self.settings.setVisible(on))
+        top.addWidget(self.btn_edit)
         top.addStretch(1)
         self.numbers_box = QCheckBox("Number the points on the map")
         self.numbers_box.setChecked(True)
@@ -147,6 +159,10 @@ class ResultsPanel(QWidget):
         top.addWidget(self.numbers_box)
         col.addLayout(top)
 
+        self.settings = QWidget()
+        sl = QVBoxLayout(self.settings)
+        sl.setContentsMargins(0, 0, 0, 0)
+        sl.setSpacing(GRID)
         grid = QHBoxLayout()
         grid.setSpacing(GRID)
         lo, hi = sm.MIN_DBM, sm.MAX_DBM
@@ -174,8 +190,10 @@ class ResultsPanel(QWidget):
             grid.addWidget(_label(text))
             grid.addWidget(w)
         grid.addStretch(1)
-        col.addLayout(grid)
-        col.addWidget(_label(DEFAULTS_HINT, muted=True, wrap=True))
+        sl.addLayout(grid)
+        sl.addWidget(_label(DEFAULTS_HINT, muted=True, wrap=True))
+        self.settings.hide()
+        col.addWidget(self.settings)
 
         row = QHBoxLayout()
         row.setSpacing(GRID)
@@ -190,9 +208,12 @@ class ResultsPanel(QWidget):
         col.addLayout(row)
 
         self.tabs = QTabWidget()
-        # The result page scrolls, so at the smallest window every control above and below
-        # the tabs stays in view and nothing is cut off.
+        # A splitter: the findings get the room that is left (drag the handle to change it);
+        # the result table above scrolls if it is squeezed, so nothing is cut off.
+        split = QSplitter(Qt.Orientation.Vertical)
+        split.setChildrenCollapsible(False)
         scroll = QScrollArea()
+        scroll.setMinimumHeight(70)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         page = QWidget()
@@ -223,10 +244,15 @@ class ResultsPanel(QWidget):
         self.findings.setReadOnly(True)
         self.findings.setPlaceholderText("Findings appear here when the results are ready.")
         self.findings.setAccessibleName("Findings")
-        self.findings.setMinimumHeight(180)
-        pl.addWidget(self.findings, 1)
+        self.findings.setMinimumHeight(110)
         scroll.setWidget(page)
-        self.tabs.addTab(scroll, "Results and findings")
+        split.addWidget(scroll)
+        split.addWidget(self.findings)
+        scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
+        split.setStretchFactor(0, 2)
+        split.setStretchFactor(1, 3)
+        self.split = split
+        self.tabs.addTab(split, "Results and findings")
         self.inventory = QTableWidget(0, 8)
         self.inventory.setHorizontalHeaderLabels(
             [
@@ -252,7 +278,7 @@ class ResultsPanel(QWidget):
         self.btn_names.clicked.connect(lambda _c=False: self.tab.on_import_names())
         self.btn_inv = QPushButton("Export AP inventory...")
         self.btn_inv.clicked.connect(lambda _c=False: self.on_export_inventory())
-        self.mask_box = QCheckBox("Mask BSSIDs and SSIDs in the report")
+        self.mask_box = QCheckBox("Mask SSIDs, BSSIDs and AP names in the report")
         self.mask_box.setChecked(False)
         self.btn_pdf = QPushButton("Save PDF report...")
         self.btn_pdf.clicked.connect(lambda _c=False: self.on_save_pdf())
@@ -445,7 +471,7 @@ class ResultsPanel(QWidget):
         s = a.snapshot
         self._update_buttons()
         if a.passed is None:
-            self.overall.setText("Not judged")
+            self.overall.setText("Not fully judged" if a.checks else "Not judged")
             self.status.setText(a.note)
         else:
             self.overall.setText(
@@ -463,7 +489,14 @@ class ResultsPanel(QWidget):
                 if c.share_pct is None
                 else f"{c.share_pct:.1f} % of {c.measured_m2 or 0:.0f} sq m"
             )
-            for col, text in enumerate((c.rule, share, c.worst, "PASS" if c.passed else "FAIL")):
+            for col, text in enumerate(
+                (
+                    c.rule,
+                    share,
+                    c.worst,
+                    "NOT JUDGED" if c.passed is None else "PASS" if c.passed else "FAIL",
+                )
+            ):
                 self.checks.setItem(r, col, QTableWidgetItem(text))
         self.checks.resizeRowsToContents()
         height = self.checks.horizontalHeader().height() + 4

@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import apnames, export, survey_file, survey_measure
+from . import apnames, export, survey_file, survey_measure, theme
 from . import heatmap as hm
 from . import survey_model as sm
 from .parse import ScanResult
@@ -240,10 +240,8 @@ class Prompts:
 
 
 def _label(text: str, muted: bool = False) -> QLabel:
-    lab = QLabel(text)
+    lab = theme.MutedLabel(text) if muted else QLabel(text)
     lab.setTextFormat(Qt.TextFormat.PlainText)
-    if muted:
-        lab.setEnabled(False)  # the palette's disabled text colour reads as secondary text
     return lab
 
 
@@ -854,7 +852,12 @@ class SurveyTab(QWidget):
             self.prompts.error(self, "AP names", f"This file was not imported: {exc}")
             return False
         if not names:
-            self.prompts.error(self, "AP names", "This file was not imported: it has no names.")
+            self.prompts.error(
+                self,
+                "AP names",
+                "Nothing was imported: the file has no names. The names this survey already "
+                "has were kept.",
+            )
             return False
         self.survey.set_ap_names(names)
         hm.set_ap_names(names)

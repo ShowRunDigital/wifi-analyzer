@@ -187,7 +187,8 @@ def clean_ap_name(value: Any, what: str = "An AP name") -> str:
     """A usable AP name (text, at most MAX_AP_NAME_CHARS after cleaning, not empty)."""
     if not isinstance(value, str) or len(value) > 4 * sm.MAX_AP_NAME_CHARS:
         _fail(f"{what} must be text of at most {sm.MAX_AP_NAME_CHARS} characters.")
-    name = parse.sanitize_text(value).strip()
+    # a line break inside a quoted CSV cell is a space, not nothing ("a\nb" is not "ab")
+    name = parse.sanitize_text(re.sub(r"[\r\n\t\v\f]+", " ", value)).strip()
     if not name or len(name) > sm.MAX_AP_NAME_CHARS:
         _fail(f"{what} must be text of 1 to {sm.MAX_AP_NAME_CHARS} characters.")
     return name

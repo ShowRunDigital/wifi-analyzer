@@ -199,7 +199,7 @@ class HostileTextTests(ReportCase):
 
     def test_control_and_bidi_characters_are_removed_before_drawing(self):
         self.assertEqual(report.clean("a\u202eb\x1b[2Jc\nd"), "ab[2Jc d")
-        self.assertEqual(len(report.clean("x" * 1000)), report.MAX_CELL_CHARS)
+        self.assertEqual(len(report.clean("x" * 5000)), 5000)  # never cut short
 
     def test_the_report_code_never_builds_rich_text(self):
         banned = re.compile(
@@ -268,11 +268,45 @@ class MaskTests(ReportCase):
         for value in self.real_values(a):
             self.assertNotIn(value, blob, value)
 
+    NAME = "Lobby <i>AP</i>"
+
+    def test_masked_report_has_no_ap_name_on_any_path_to_the_pdf(self):
+        a, path, _n, cap = self.make(mask=True)
+        self.assertTrue(any(e.name == self.NAME for e in a.inventory))
+        text = "\n".join(cap)
+        for needle in ("Lobby", "<i>", "AP</i>"):
+            self.assertNotIn(needle, text, needle)
+        self.assertIn("AP name 1", text)
+        data = path.read_bytes()  # what is readable in the file itself: metadata, not the text
+        for needle in (b"Lobby", b"02:99:00", b"Corp-"):
+            self.assertNotIn(needle, data, needle)
+        self.assertIn(b"/Title", data)  # the title is a fixed string (UTF-16, so not greppable)
+        # unmasked, the same name is there
+        _a, _p, _n, cap2 = self.make()
+        self.assertIn(self.NAME, "\n".join(cap2))
+
+    def test_the_mask_note_says_what_masking_does_not_cover(self):
+        _a, _p, _n, cap = self.make(mask=True)
+        note = [c for c in cap if c.startswith("Network names")][0]
+        for part in ("AP names", "floor-plan picture", "times of the points", "size of the plan"):
+            self.assertIn(part, note)
+
+    def test_the_default_file_name_and_the_title_hold_nothing_from_the_survey(self):
+        from wifi_analyzer.survey_results import PRIVACY_HINT
+
+        source = (ROOT / "wifi_analyzer" / "survey_results.py").read_text(encoding="utf-8")
+        self.assertIn('"survey-report.pdf"', source)
+        self.assertIn("AP names", PRIVACY_HINT)
+        self.assertIn("floor-plan picture", PRIVACY_HINT)
+
     def test_the_masker_alone(self):
         m = report.Masker(True, ["b", "a", "a", parse_hidden()])
         self.assertEqual((m.ssid("a"), m.ssid("b")), ("SSID 1", "SSID 2"))
         self.assertEqual(m.ssid(parse_hidden()), parse_hidden())
         self.assertEqual(m.bssid("02:00:00:00:00:01"), report.MASKED_BSSID)
+        named = report.Masker(True, [], ["zed", "alpha", "", "alpha"])
+        self.assertEqual((named.name("alpha"), named.name("zed")), ("AP name 1", "AP name 2"))
+        self.assertEqual(report.Masker(False, [], ["alpha"]).name("alpha"), "alpha")
         off = report.Masker(False, ["a"])
         self.assertEqual(
             (off.ssid("a"), off.bssid("02:00:00:00:00:01")), ("a", "02:00:00:00:00:01")
@@ -283,6 +317,50 @@ def parse_hidden():
     from wifi_analyzer import parse
 
     return parse.HIDDEN_LABEL
+
+
+class NothingIsCutOff(ReportCase):
+    def test_a_finding_longer_than_a_page_is_paginated_whole(self):
+        a = an.analyse(syn.demo_survey())
+        words = " ".join(f"word{i}" for i in range(6000))
+        long = replace(a.findings[0], detail=words)
+        a = replace(a, findings=(long, *a.findings[1:]))
+        cap = []
+        pages = report.write_pdf(self.dir / "r.pdf", a, capture=cap)
+        self.assertIn(words, cap)  # the whole paragraph was drawn, not its first 2000 characters
+        self.assertGreater(pages, 8)
+        self.assertEqual(pages_in((self.dir / "r.pdf").read_bytes()), pages)
+
+    def test_many_ssids_on_one_radio_are_counted_not_cut_in_the_middle(self):
+        s = sm.Survey(sm.Plan(800, 600, None), sm.Scale(40.0, "m"), radius_m=8.0)
+        rs = tuple(
+            sm.Reading("02:00:00:00:01:01", f"net-{i:02d}", -50, 36, "5 GHz") for i in range(20)
+        )
+        s.points.append(sm.Point(200.0, 200.0, 1.7e9, rs))
+        _a, _p, _n, cap = self.make(s)
+        cell = [c for c in cap if c.startswith("net-00")][0]
+        self.assertTrue(cell.endswith("and 14 more (see the inventory CSV)"), cell)
+
+    def test_a_partly_judged_survey_says_so_in_the_report(self):
+        s = sm.Survey(sm.Plan(800, 600, None), sm.Scale(40.0, "m"), radius_m=8.0)
+        s.points.append(
+            sm.Point(
+                200.0,
+                200.0,
+                1.7e9,
+                (
+                    sm.Reading("02:00:00:00:01:01", "A", -50, None, "unknown"),
+                    sm.Reading("02:00:00:00:02:01", "B", -55, 149, "5 GHz"),
+                ),
+            )
+        )
+        a, _p, _n, cap = self.make(s)
+        self.assertIsNone(a.passed)
+        text = "\n".join(cap)
+        self.assertIn("NOT FULLY JUDGED", text)
+        self.assertIn("NOT JUDGED", cap)
+        self.assertIn("not judged at 1 point", text)
+        self.assertIn("Co-channel crowding not judged", text)
 
 
 class WriteSafetyTests(ReportCase):

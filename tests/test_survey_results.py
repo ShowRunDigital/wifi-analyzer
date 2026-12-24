@@ -108,6 +108,31 @@ class ShowResultsTests(ResultsCase):
         self.assertEqual(tab.results.profile_box.currentText(), "Custom")
         self.assertTrue(tab.results.checks.rowCount() == 3)
 
+    def test_a_partly_judged_survey_is_not_shown_as_a_pass(self):
+        s = sm.Survey(sm.Plan(800, 600, None), sm.Scale(40.0, "m"), radius_m=8.0)
+        s.points.append(
+            sm.Point(
+                200.0,
+                200.0,
+                1.7e9,
+                (
+                    sm.Reading("02:00:00:00:01:01", "A", -50, None, "unknown"),
+                    sm.Reading("02:00:00:00:02:01", "B", -55, 149, "5 GHz"),
+                ),
+            )
+        )
+        tab = self.make(s)
+        tab.show_results()
+        wait_results(tab)
+        self.assertEqual(tab.results.overall.text(), "Not fully judged")
+        self.assertEqual(tab.results.checks.item(2, 3).text(), "NOT JUDGED")
+        self.assertIn("Co-channel crowding not judged", tab.results.findings.toPlainText())
+
+    def test_the_mask_checkbox_says_what_it_covers(self):
+        tab = self.make()
+        self.assertIn("AP names", tab.results.mask_box.text())
+        self.assertFalse(tab.results.mask_box.isChecked())
+
     def test_a_blank_survey_is_not_judged_and_says_why(self):
         tab = self.make(sm.blank_survey())
         tab.show_results()
@@ -440,6 +465,8 @@ class ApNamesTests(ResultsCase):
             self.assertEqual(tab.survey.ap_names, snapshot, why)
             self.assertEqual(hm.AP_NAME_OVERRIDES, snapshot, why)
             self.assertFalse(tab.survey.dirty, why)
+        empty = [t for _, t in self.prompts.errors if "no names" in t]
+        self.assertTrue(empty and all("Nothing was imported" in t for t in empty))
         self.assertFalse(tab.import_ap_names(self.dir / "missing.csv"))
         self.assertEqual(len(self.prompts.errors), 4)
         self.assertTrue(all(t == "AP names" for t, _ in self.prompts.errors))
@@ -518,7 +545,15 @@ class LayoutTests(ResultsCase):
             self.assertTrue(area.contains(w.mapTo(panel, w.rect().topLeft())), type(w).__name__)
             self.assertTrue(area.contains(corner), type(w).__name__)
             self.assertGreaterEqual(w.width(), w.minimumSizeHint().width(), type(w).__name__)
-        self.assertGreaterEqual(seen, 11)  # back, profile, 4 numbers, 3 buttons, 2 check boxes
+        self.assertGreaterEqual(seen, 8)  # back, profile, edit, 3 buttons, 2 check boxes
+        self.assertGreaterEqual(panel.findings.height(), 100)  # the findings have room
+        self.assertGreater(panel.findings.viewport().height(), 80)
+        panel.btn_edit.setChecked(True)  # the four numbers can be shown; they fit too
+        settle()
+        for w in (panel.primary_spin, panel.second_spin, panel.max_spin, panel.co_spin):
+            self.assertTrue(w.isVisible())
+            self.assertTrue(area.contains(w.mapTo(panel, w.rect().bottomRight())))
+        self.assertGreaterEqual(panel.findings.height(), 60)  # still usable with them shown
         for i in range(panel.tabs.count()):  # every tab can be opened and is not empty-sized
             panel.tabs.setCurrentIndex(i)
             settle(2)
@@ -527,6 +562,91 @@ class LayoutTests(ResultsCase):
     def test_the_map_page_still_fits_across_with_the_new_button(self):
         tab = self.make()
         self.assertLessEqual(tab.map_page.minimumSizeHint().width(), 880)
+
+
+class ContrastTests(ResultsCase):
+    def check(self, palette):
+        from PySide6.QtGui import QPalette
+
+        from wifi_analyzer import theme
+
+        label = theme.MutedLabel("secondary text")
+        self.addCleanup(label.deleteLater)
+        APP.setPalette(palette)
+        settle()
+        shown = label.palette().color(QPalette.ColorRole.WindowText)
+        window = label.palette().color(QPalette.ColorRole.Window)
+        return theme.contrast_ratio(shown, window), shown
+
+    def test_secondary_text_reads_at_4_5_to_1_in_light_and_dark_and_follows_a_switch(self):
+        from wifi_analyzer import theme
+
+        self.addCleanup(lambda: APP.setPalette(APP.style().standardPalette()))
+        light, c_light = self.check(theme.light_palette())
+        dark, c_dark = self.check(theme.dark_palette())
+        self.assertGreaterEqual(light, 4.5)
+        self.assertGreaterEqual(dark, 4.5)
+        self.assertNotEqual(c_light.name(), c_dark.name())
+        std, _ = self.check(APP.style().standardPalette())
+        self.assertGreaterEqual(std, 4.5)
+
+    def test_the_floor_bites_when_the_plain_fade_would_be_too_faint(self):
+        from PySide6.QtGui import QColor, QPalette
+
+        from wifi_analyzer import theme
+
+        pal = QPalette()
+        pal.setColor(QPalette.ColorRole.Window, QColor("#ffffff"))
+        pal.setColor(QPalette.ColorRole.Text, QColor("#595959"))
+        window, text = QColor("#ffffff"), QColor("#595959")
+        self.assertLess(theme.contrast_ratio(theme.mix(text, window, 0.62), window), 4.5)
+        self.assertGreaterEqual(theme.contrast_ratio(theme.muted_color(pal), window), 4.5)
+
+    def test_a_label_that_switches_theme_while_it_exists_is_updated(self):
+        from PySide6.QtGui import QPalette
+
+        from wifi_analyzer import theme
+
+        self.addCleanup(lambda: APP.setPalette(APP.style().standardPalette()))
+        APP.setPalette(theme.light_palette())
+        label = theme.MutedLabel("x")
+        settle()
+        before = label.palette().color(QPalette.ColorRole.WindowText).name()
+        APP.setPalette(theme.dark_palette())
+        settle()
+        self.assertNotEqual(label.palette().color(QPalette.ColorRole.WindowText).name(), before)
+
+    def test_the_old_disabled_label_pattern_was_below_4_5(self):
+        """Why the helper exists: Qt's disabled text colour is far below the floor."""
+        from PySide6.QtGui import QPalette
+
+        from wifi_analyzer import theme
+
+        pal = theme.light_palette()
+        dis = pal.color(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText)
+        self.assertLess(theme.contrast_ratio(dis, pal.color(QPalette.ColorRole.Window)), 4.5)
+
+    def test_no_survey_module_greys_text_by_disabling_it(self):
+        import re
+
+        from test_report import ROOT
+
+        pattern = re.compile(r"\.setEnabled\(False\)\s*(#.*)?\n")
+        offenders = []
+        for name in ("survey_results.py", "survey_ui.py", "survey_view.py"):
+            text = (ROOT / "wifi_analyzer" / name).read_text(encoding="utf-8")
+            for m in re.finditer(r"(\w+)\.setEnabled\(False\)", text):
+                offenders.append((name, m.group(0)))
+        self.assertEqual(offenders, [])
+        self.assertTrue(pattern.search("lab.setEnabled(False)  # grey\n"))  # the guard bites
+
+    def test_the_results_page_uses_the_helper_for_every_secondary_label(self):
+        from wifi_analyzer import theme
+
+        tab = self.make()
+        muted = tab.results.findChildren(theme.MutedLabel)
+        self.assertGreaterEqual(len(muted), 3)  # defaults hint, area note, privacy hint
+        self.assertTrue(all(isinstance(w, theme.MutedLabel) for w in (tab.ap_hint, tab.readout)))
 
 
 class NoNestedLoopTests(ResultsCase):

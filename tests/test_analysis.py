@@ -228,6 +228,111 @@ class NeverBetterThanMeasured(unittest.TestCase):
         self.assertFalse(a.checks[0].passed)
 
 
+class RoundingAndWeights(unittest.TestCase):
+    def test_one_failing_cell_among_2100_is_99_9_not_100(self):
+        """100 * 2099 / 2100 = 99.952: round() would print 100.0, floor gives 99.9."""
+        w, h = 8192, 4096
+        s = sm.Survey(sm.Plan(w, h, None), sm.Scale(20.0, "m"), radius_m=1.0, requirement=VOICE)
+        cell = 53  # ceil(sqrt(8192 * 4096 / 12000)); checked below
+        cols = -(-w // cell)
+        good = good_point(0, 0).readings
+        for n in range(2100):
+            x, y = (n % cols + 0.5) * cell, (n // cols + 0.5) * cell
+            s.points.append(sm.Point(x, y, 1.0, (rd(bss(1), -90),) if n == 7 else good))
+        a = an.analyse(s)
+        grid = a.grids["primary"]
+        self.assertEqual(grid.cell_px, cell)
+        self.assertEqual(sum(v is not None for v in grid.values), 2100)
+        c = a.checks[0]
+        self.assertFalse(c.passed)
+        self.assertEqual(c.share_pct, 99.9)
+        self.assertEqual(round(100.0 * 2099 / 2100, 1), 100.0)  # why the test exists
+
+    def test_cells_that_stick_out_of_the_plan_count_for_the_part_that_is_on_it(self):
+        # 1005 px wide: cells of 10 px, so the last column is 5 px wide (half a cell). The
+        # radius (2 px) is smaller than a cell: only the cells that hold a point are measured.
+        s = sm.Survey(sm.Plan(1005, 1000, None), sm.Scale(2.0, "m"), radius_m=1.0)
+        s.requirement = VOICE
+        s.points.append(sm.Point(505.0, 505.0, 1.0, good_point(0, 0).readings))
+        s.points.append(sm.Point(1002.0, 505.0, 1.0, (rd(bss(1), -90),)))
+        a = an.analyse(s)
+        g = a.grids["primary"]
+        self.assertEqual((g.cell_px, g.cols), (10, 101))
+        c = a.checks[0]
+        cell_m2 = (10 / 2.0) ** 2
+        self.assertAlmostEqual(c.measured_m2, 1.5 * cell_m2)  # a full cell and half a cell
+        self.assertAlmostEqual(c.failing_m2, 0.5 * cell_m2)
+        self.assertEqual(c.share_pct, 66.6)  # unweighted it would be 50.0
+
+
+class NonStandardChannels(unittest.TestCase):
+    def test_every_24_ghz_channel_but_1_6_11_is_listed(self):
+        for ch in (2, 3, 4, 5, 7, 8, 9, 10, 12, 13, 14):
+            a = an.analyse(survey(pt(5, 5, rd(bss(1), -50, channel=ch, band="2.4 GHz")), req=VOICE))
+            f = [x for x in a.findings if x.kind == an.FINDING_BAND24]
+            self.assertEqual(len(f), 1, ch)
+            self.assertIn(f"channel {ch}", f[0].detail)
+        for ch in (1, 6, 11):
+            a = an.analyse(survey(pt(5, 5, rd(bss(1), -50, channel=ch, band="2.4 GHz")), req=VOICE))
+            self.assertFalse([x for x in a.findings if x.kind == an.FINDING_BAND24], ch)
+
+    def test_other_bands_with_the_same_numbers_are_not_24_ghz(self):
+        r = [rd(bss(i), -50, channel=3, band=b) for i, b in ((1, "5 GHz"), (2, "6 GHz"))]
+        a = an.analyse(survey(pt(5, 5, *r), req=VOICE))
+        self.assertFalse([x for x in a.findings if x.kind == an.FINDING_BAND24])
+
+    def test_a_long_list_is_counted_not_cut_off(self):
+        readings = [
+            rd(bss(i), -50 - i, channel=(2, 4, 12)[i % 3], band="2.4 GHz") for i in range(40)
+        ]
+        a = an.analyse(survey(pt(5, 5, *readings), req=VOICE))
+        f = [x for x in a.findings if x.kind == an.FINDING_BAND24][0]
+        self.assertEqual(len(f.aps), len(a.inventory))
+        self.assertIn(f"and {len(f.aps) - an.MAX_POINTS_LISTED} more", f.detail)
+        weak = an.analyse(survey(*[pt(1 + i, 1, rd(bss(1), -90)) for i in range(30)], req=VOICE))
+        where = [x for x in weak.findings if x.kind == an.FINDING_WEAK][0].where
+        self.assertIn("and 18 more", where)
+
+
+class UnknownChannel(unittest.TestCase):
+    """The strongest AP's channel is unknown: the co-channel rule cannot be applied there, and
+    that must never read as a pass."""
+
+    def two_aps_one_unknown(self, x=5):
+        return pt(x, 5, rd(bss(1), -50, channel=None, band="unknown"), rd(bss(2), -55, channel=149))
+
+    def test_not_a_silent_pass(self):
+        a = an.analyse(survey(self.two_aps_one_unknown(), req=VOICE))
+        co = a.checks[2]
+        self.assertIsNone(co.passed)
+        self.assertEqual(co.unjudged_points, (1,))
+        self.assertIn("not judged", co.worst)
+        self.assertIsNone(co.share_pct)
+        self.assertIsNone(a.passed)  # nothing failed, yet not a PASS
+        self.assertIn("Not fully judged", a.note)
+        self.assertIsNone(a.grids["cochannel"])
+        f = [x for x in a.findings if x.kind == an.FINDING_UNJUDGED]
+        self.assertEqual((len(f), f[0].points), (1, (1,)))
+        self.assertIn("not a pass", f[0].detail)
+
+    def test_only_the_unknown_points_are_left_out(self):
+        crowded = (rd(bss(1), -50), rd(bss(2), -55), rd(bss(3), -60))
+        s = survey(self.two_aps_one_unknown(2), pt(30, 5, *crowded), req=VOICE)
+        a = an.analyse(s)
+        co = a.checks[2]
+        self.assertFalse(co.passed)  # the judged point is crowded
+        self.assertEqual((co.failing_points, co.unjudged_points), ((2,), (1,)))
+        self.assertIs(a.passed, False)
+        self.assertGreater(co.share_pct, -1)
+        grid = a.grids["cochannel"]
+        self.assertIsNone(grid.value_at(2 * PPM, 5 * PPM))  # nothing painted at the unjudged one
+
+    def test_a_clean_survey_with_every_channel_known_still_passes(self):
+        a = an.analyse(survey(good_point(5, 5), req=VOICE))
+        self.assertIs(a.passed, True)
+        self.assertEqual(a.checks[2].unjudged_points, ())
+
+
 class NotJudged(unittest.TestCase):
     def test_no_scale_means_no_pass_or_fail_but_still_an_inventory(self):
         s = survey(good_point(5, 5))
@@ -437,6 +542,12 @@ class NamesFileTests(unittest.TestCase):
     def test_a_file_without_a_header_and_the_same_name_twice(self):
         got = apnames.load_names(self.write("02:00:00:00:00:01,x\n02:00:00:00:00:02,x\n"))
         self.assertEqual(set(got.values()), {"x"})
+
+    def test_a_line_break_inside_a_quoted_name_is_a_space_not_nothing(self):
+        got = apnames.load_names(
+            self.write('02:00:00:00:00:01,"a\nb"\n02:00:00:00:00:02,"c\r\n\td"\n')
+        )
+        self.assertEqual(got, {"02:00:00:00:00:01": "a b", "02:00:00:00:00:02": "c d"})
 
     def test_a_quoted_name_with_a_comma(self):
         got = apnames.load_names(self.write('02:00:00:00:00:01,"Hall, east"\n'))

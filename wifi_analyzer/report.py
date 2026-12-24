@@ -44,7 +44,7 @@ INK = QColor("#191919")
 MUTED = QColor("#595959")
 RULE = QColor("#c8c8c8")
 GOOD, BAD, NEUTRAL = QColor("#0aac23"), QColor("#dc3c3d"), QColor("#767676")
-MAX_CELL_CHARS = 300
+MAX_SSIDS_PER_CELL = 6  # more are counted, never cut off mid-name
 MAP_MAX_HEIGHT = 285.0
 MAP_PIXELS_PER_POINT = 2.2
 MASKED_BSSID = "xx:xx:xx:xx:xx:xx"
@@ -53,7 +53,11 @@ PRIVACY_NOTE = (
     "place that was surveyed. Share it only with people who may see them, or mask them "
     "when you create the report."
 )
-MASK_NOTE = "Network names (SSIDs) and addresses (BSSIDs) are masked in this report."
+MASK_NOTE = (
+    "Network names (SSIDs), addresses (BSSIDs) and AP names are masked in this report. "
+    "Not masked: any text inside the floor-plan picture, the times of the points and the "
+    "size of the plan."
+)
 
 LIMITS = (
     "Laptop adapter only. Every reading comes from this computer's Wi-Fi adapter, held "
@@ -95,22 +99,29 @@ class ReportOptions:
     now: float | None = None  # the report date, epoch seconds; None: the current time
 
 
-def clean(text: str, limit: int = MAX_CELL_CHARS) -> str:
-    """Text for drawing: control and format characters removed, one line, cut to a limit."""
-    text = parse.sanitize_text(" ".join(str(text).split()))
-    return text if len(text) <= limit else text[: limit - 1] + "…"
+def clean(text: str) -> str:
+    """Text for drawing: control and format characters removed, on one line. Never shortened:
+    anything that could be too long is bounded and counted by the caller, in words."""
+    return parse.sanitize_text(" ".join(str(text).split()))
 
 
 class Masker:
-    """Replaces SSIDs by 'SSID n' and BSSIDs by x's when masking is on, else changes nothing."""
+    """Replaces SSIDs by 'SSID n', AP names by 'AP name n' and BSSIDs by x's when masking is on,
+    else changes nothing. The numbers follow the sorted order, so they are stable."""
 
-    def __init__(self, on: bool, ssids: list[str]) -> None:
+    def __init__(self, on: bool, ssids: list[str], names: list[str] | None = None) -> None:
         self.on = on
+        self._name = {
+            n: f"AP name {i}" for i, n in enumerate(sorted({x for x in names or [] if x}), 1)
+        }
         names = sorted({s for s in ssids if s not in (parse.HIDDEN_LABEL, parse.INVALID_LABEL)})
         self._ssid = {s: f"SSID {i}" for i, s in enumerate(names, start=1)}
 
     def ssid(self, text: str) -> str:
         return self._ssid.get(text, text) if self.on else text
+
+    def name(self, text: str) -> str:
+        return self._name.get(text, text) if self.on else text
 
     def bssid(self, text: str) -> str:
         return MASKED_BSSID if self.on else text
@@ -239,13 +250,25 @@ class _Doc:
     def para(
         self, text: str, px: float = 9, bold: bool = False, indent: float = 0, color=INK
     ) -> None:
-        text = clean(text, 2000)
+        text = clean(text)
         width = self.cw - indent
-        h = self.measure(text, px, bold, width)
-        if self.y + h > self.bottom and self.y > MARGIN:
-            self.new_page()
-        self.draw(self.left + indent, self.y, width, text, px, bold, color)
-        self.y += h + 3
+        step = self.line_height(px, bold)
+        lines = self.wrap(text, px, bold, width)
+        if self.capture is not None:
+            self.capture.append(text)
+        self.p.setFont(self.font(px, bold))
+        self.p.setPen(color)
+        ascent = self.metrics(px, bold).ascent() / self.scale
+        for i, line in enumerate(lines):
+            # a paragraph longer than a page simply continues on the next one
+            if self.y + step > self.bottom and self.y > MARGIN:
+                self.new_page()
+                self.p.setFont(self.font(px, bold))
+                self.p.setPen(color)
+            self.p.drawText(QPointF(self.left + indent, self.y + ascent), line)
+            self.y += step
+            if i == len(lines) - 1:
+                self.y += 3
 
     def heading(self, text: str, px: float = 14) -> None:
         self.ensure(px * 3)
@@ -420,20 +443,19 @@ def _section_title(d: _Doc, a: an.Analysis, o: ReportOptions, now: float) -> Non
 def _section_results(d: _Doc, a: an.Analysis) -> None:
     s = a.snapshot
     d.heading("Result")
-    if a.passed is None:
+    if not a.checks:
         d.badge(None, d.left, d.y, 16)
         d.para(f"Not judged. {a.note}", 11, True, indent=24)
         return
-    y0 = d.y
-    d.badge(a.passed, d.left, y0, 16)
-    d.para(
-        "PASS: every measured area meets the requirement"
-        if a.passed
-        else "FAIL: part of the measured area does not meet the requirement",
-        11,
-        True,
-        indent=24,
-    )
+    d.badge(a.passed, d.left, d.y, 16)
+    headline = {
+        True: "PASS: every measured area meets the requirement",
+        False: "FAIL: part of the measured area does not meet the requirement",
+        None: "NOT FULLY JUDGED: nothing that could be judged failed, but part could not be judged",
+    }[a.passed]
+    d.para(headline, 11, True, indent=24)
+    if a.passed is None and a.note:
+        d.para(a.note, 9, indent=24)
     rows = []
     for c in a.checks:
         share = "-" if c.share_pct is None else f"{c.share_pct:.1f} %"
@@ -443,7 +465,7 @@ def _section_results(d: _Doc, a: an.Analysis) -> None:
                 c.rule,
                 f"{share} of {_area(s, c.measured_m2 or 0)}",
                 c.worst,
-                "PASS" if c.passed else "FAIL",
+                "NOT JUDGED" if c.passed is None else "PASS" if c.passed else "FAIL",
             ]
         )
     d.table(
@@ -451,13 +473,13 @@ def _section_results(d: _Doc, a: an.Analysis) -> None:
             ("Requirement", 2.0),
             ("Rule", 5.0),
             ("Measured area that meets it", 3.2),
-            ("Worst measured", 2.2),
-            ("Result", 1.2),
+            ("Worst measured", 2.6),
+            ("Result", 1.4),
         ],
         rows,
         8.5,
     )
-    total = a.checks[0].measured_m2 or 0.0
+    total = max((c.measured_m2 or 0.0) for c in a.checks)
     d.para(
         f"Measured area: the part of the plan within {_length(s, s.radius_m)} of a measured "
         f"point, {_area(s, total)} in all. Areas farther from every point are not judged. "
@@ -538,7 +560,7 @@ MAP_TITLES = {
 
 def _section_maps(d: _Doc, a: an.Analysis, plan_image: QImage | None) -> None:
     s = a.snapshot
-    if a.passed is None:
+    if not a.checks:
         return
     cover = coverage_mask(s)
     for kind in (an.KIND_PRIMARY, an.KIND_SECOND, an.KIND_COCHANNEL):
@@ -547,6 +569,11 @@ def _section_maps(d: _Doc, a: an.Analysis, plan_image: QImage | None) -> None:
         aspect = s.plan.width / s.plan.height
         d.ensure(min(d.cw, MAP_MAX_HEIGHT * aspect) / aspect + 135)
         d.heading(f"Map: {title}")
+        if kind == an.KIND_COCHANNEL and any(c.unjudged_points for c in a.checks):
+            text += (
+                " Points whose strongest AP has no known channel are not judged and not "
+                "painted; their rings show 0 only because nothing could be counted."
+            )
         d.para(text, 8.5, color=MUTED)
         px = round(min(d.cw, 600) * MAP_PIXELS_PER_POINT)
         image = render_map_image(s, plan_image, grid, spec, a.values[kind], px, cover)
@@ -562,12 +589,15 @@ def _section_inventory(d: _Doc, a: an.Analysis, mask: Masker) -> None:
     rows = []
     for e in a.inventory:
         extra = f" (+{len(e.bssids) - 1})" if len(e.bssids) > 1 else ""
+        shown = [mask.ssid(x) for x in e.ssids[:MAX_SSIDS_PER_CELL]]
+        if len(e.ssids) > MAX_SSIDS_PER_CELL:
+            shown.append(f"and {len(e.ssids) - MAX_SSIDS_PER_CELL} more (see the inventory CSV)")
         rows.append(
             [
                 str(e.number),
-                e.name or "-",
+                mask.name(e.name) if e.name else "-",
                 mask.bssid(e.bssids[0]) + extra,
-                ", ".join(mask.ssid(x) for x in e.ssids),
+                ", ".join(shown),
                 e.band,
                 "?" if e.channel is None else str(e.channel),
                 f"{e.strongest_dbm} (pt {e.strongest_point})",
@@ -623,7 +653,7 @@ def _render(
     if plan_image is not None and plan_image.isNull():
         plan_image = None
     ssids = [x for e in a.inventory for x in e.ssids]
-    mask = Masker(o.mask, ssids)
+    mask = Masker(o.mask, ssids, [e.name for e in a.inventory])
     p = QPainter()
     if not p.begin(writer):
         raise ReportError("Could not start writing the PDF.")

@@ -213,6 +213,9 @@ Licences: PySide6 and Qt are used under the GPL-3.0, like this project. See
   worst-of-cell rule applies: a result is never better than the measurements. A share below
   100 % is rounded down and never printed as 100 %; a requirement passes only if no measured
   cell fails, and "not heard" never meets a level.
+- Where the strongest AP's channel is unknown, the co-channel rule cannot be applied; those
+  points are reported as *not judged* (the result is then "Not fully judged", never a pass).
+  Long lists in findings are cut to 12 and counted ("and N more"), never silently dropped.
 - **Findings** (weak areas, poor second-AP coverage, crowded channels, 2.4 GHz APs on
   channels other than 1, 6 and 11) name the numbered points (turn on "Number the points on
   the map" to see them on the plan) and give a plain next step. 1, 6 and 11 are the usual
@@ -227,7 +230,9 @@ Licences: PySide6 and Qt are used under the GPL-3.0, like this project. See
 - **PDF report** (A4): title and date, settings, results, findings, maps (strongest AP,
   second AP, co-channel overlap, with point numbers), the inventory and a limits section.
   All text from outside is drawn as plain text, never as markup. **Reports hold real network
-  names and addresses**: an option masks SSIDs and BSSIDs (off by default). The report is
+  names and addresses**: an option masks SSIDs (as `SSID n`), BSSIDs and AP names (as
+  `AP name n`) everywhere in the report (off by default). **Masking does not cover** any text
+  inside the floor-plan picture, the times of the points or the size of the plan. The report is
   written from the result you see and only if that result matches the survey as it is now.
 - The survey file is schema 2; schema 1 files still open (their pass level becomes a Custom
   requirement) and a file from a newer version is refused with a message.

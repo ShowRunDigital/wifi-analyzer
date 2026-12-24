@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from . import heatmap as hm
 from . import parse
@@ -31,8 +31,9 @@ EPS = 1e-6  # dB, or a fraction of an AP: float noise in the interpolation, noth
 KIND_PRIMARY, KIND_SECOND, KIND_COCHANNEL = "primary", "second", "cochannel"
 FINDING_WEAK, FINDING_SECOND = "weak_area", "second_ap"
 FINDING_COCHANNEL, FINDING_BAND24 = "cochannel", "band24_channel"
+FINDING_UNJUDGED = "cochannel_unjudged"
 USUAL_24_CHANNELS = (1, 6, 11)
-MAX_POINTS_LISTED = 12  # points named in one finding; the rest are counted
+MAX_POINTS_LISTED = 12  # points (or APs) named in one finding; the rest are counted
 
 NO_SCALE_NOTE = "The scale is not set, so no area can be judged. Set the scale first."
 NO_POINTS_NOTE = "There are no measured points yet, so no area can be judged."
@@ -65,6 +66,7 @@ class Check:
     passed: bool | None  # None: not judged
     worst: str  # the worst value in the measured area, in words
     failing_points: tuple[int, ...]  # 1-based numbers of measured points that fail themselves
+    unjudged_points: tuple[int, ...] = ()  # points this check could not judge (see below)
 
 
 @dataclass(frozen=True)
@@ -129,6 +131,13 @@ def cochannel_count(point: sm.Point, level_dbm: int) -> int:
     return 1 + int(hm.point_value(hm.LayerSpec(hm.OVERLAP, level_dbm=level_dbm), point))
 
 
+def cochannel_judged(point: sm.Point) -> bool:
+    """False where the strongest AP's channel is unknown: nothing says which APs share it, so
+    the co-channel rule cannot be applied there (and must not pass by default)."""
+    aps = hm.strongest_per_ap(point)
+    return not aps or aps[0].channel is not None
+
+
 def signal_ok(value: float, level_dbm: int) -> bool:
     """A signal value meets a level. 'Not heard' never does, whatever the level."""
     return value > sm.NOT_HEARD_DBM and value >= level_dbm - EPS
@@ -177,7 +186,7 @@ def _fmt_aps(n: float) -> str:
 
 def _check(
     kind: str,
-    grid: hm.HeatGrid,
+    grid: hm.HeatGrid | None,
     snap: sm.Survey,
     ok: Callable[[float], bool],
     worst_of: Callable[[list[float]], str],
@@ -185,6 +194,8 @@ def _check(
     rule: str,
     failing_points: tuple[int, ...],
 ) -> Check:
+    if grid is None:
+        return Check(kind, title, rule, None, None, None, None, "not judged", ())
     ppm = snap.scale.px_per_m or 1.0
     cell_m2 = (grid.cell_px / ppm) ** 2
     weights = _cell_weights(grid, snap.plan)
@@ -277,7 +288,7 @@ def _where(snap: sm.Survey, numbers: tuple[int, ...]) -> str:
     word = "point" if len(numbers) == 1 else "points"
     text = f"{word} " + "; ".join(parts)
     if more > 0:
-        text += f"; and {more} more"
+        text += f"; and {more} more (the maps in the report and the points CSV show them all)"
     if ppm:
         text += " (distances from the plan's top left corner)"
     return text
@@ -369,6 +380,22 @@ def build_findings(
                 "APs different channels or lower their transmit power, then walk again.",
             )
         )
+    unjudged = tuple(n for n, p in enumerate(snap.points, start=1) if not cochannel_judged(p))
+    if unjudged:
+        out.append(
+            Finding(
+                FINDING_UNJUDGED,
+                "Co-channel crowding not judged at some points",
+                f"At {_of(len(unjudged), len(snap.points))} the adapter did not report the "
+                "channel of the strongest AP, so the co-channel rule could not be applied "
+                "there. This is not a pass.",
+                _where(snap, unjudged),
+                unjudged,
+                (),
+                "Measure these places again. If the channel is still unknown, check the APs "
+                "in the AP inventory (channel shown as ?).",
+            )
+        )
     nonstd = [
         e
         for e in inv
@@ -378,8 +405,10 @@ def build_findings(
         listed = "; ".join(
             f"AP {e.number} on channel {e.channel} (strongest {e.strongest_dbm} dBm, "
             f"heard at {e.points_heard} of {len(snap.points)} points)"
-            for e in nonstd
+            for e in nonstd[:MAX_POINTS_LISTED]
         )
+        if len(nonstd) > MAX_POINTS_LISTED:
+            listed += f"; and {len(nonstd) - MAX_POINTS_LISTED} more (see the AP inventory)"
         out.append(
             Finding(
                 FINDING_BAND24,
@@ -388,7 +417,14 @@ def build_findings(
                 "where local rules allow those channels; this program does not know your "
                 "country's rules or your design, so treat this as something to check.",
                 "strongest at "
-                + ", ".join(f"point {e.strongest_point} (AP {e.number})" for e in nonstd),
+                + ", ".join(
+                    f"point {e.strongest_point} (AP {e.number})" for e in nonstd[:MAX_POINTS_LISTED]
+                )
+                + (
+                    f"; and {len(nonstd) - MAX_POINTS_LISTED} more (see the AP inventory)"
+                    if len(nonstd) > MAX_POINTS_LISTED
+                    else ""
+                ),
                 tuple(sorted({e.strongest_point for e in nonstd})),
                 tuple(e.number for e in nonstd),
                 "If these APs are yours, consider moving them to channel 1, 6 or 11. APs that "
@@ -427,18 +463,23 @@ def analyse(
     checks: tuple[Check, ...] = ()
     if not note:
         assert ppm is not None
+        judged = [p for p in snap.points if cochannel_judged(p)]
         for k, spec in specs.items():
+            used = judged if k == KIND_COCHANNEL else snap.points
+            if not used:
+                continue  # nothing to map: the check says "not judged"
             grids[k] = hm.compute_grid(
                 snap.plan.width,
                 snap.plan.height,
                 ppm,
-                snap.points,
+                used,
                 spec,
                 snap.radius_m,
                 cancel=cancel,
             )
         pr, sc, co = grids[KIND_PRIMARY], grids[KIND_SECOND], grids[KIND_COCHANNEL]
-        assert pr is not None and sc is not None and co is not None
+        assert pr is not None and sc is not None
+        unjudged = tuple(n for n, p in enumerate(snap.points, start=1) if not cochannel_judged(p))
 
         def fails(kind: str, ok: Callable[[float], bool]) -> tuple[int, ...]:
             return tuple(n for n, v in enumerate(values[kind], start=1) if not ok(v))
@@ -473,10 +514,36 @@ def analyse(
                 "Co-channel APs",
                 f"At most {req.cochannel_max} APs (the strongest included) share the "
                 f"strongest AP's channel at {req.cochannel_dbm} dBm or stronger",
-                fails(KIND_COCHANNEL, lambda v: cochannel_ok(v, req.cochannel_max)),
+                tuple(
+                    n
+                    for n, v in enumerate(values[KIND_COCHANNEL], start=1)
+                    if n not in unjudged and not cochannel_ok(v, req.cochannel_max)
+                ),
             ),
         )
-    passed = None if not checks else all(c.passed for c in checks)
+        if unjudged:
+            c = checks[2]
+            checks = (
+                *checks[:2],
+                replace(
+                    c,
+                    worst=f"{c.worst}; not judged at {len(unjudged)} point"
+                    f"{'' if len(unjudged) == 1 else 's'} (the strongest AP's channel is unknown)",
+                    unjudged_points=unjudged,
+                ),
+            )
+    if not checks:
+        passed = None
+    elif any(c.passed is False for c in checks):
+        passed = False
+    elif any(c.passed is None or c.unjudged_points for c in checks):
+        passed = None  # nothing failed, but not everything could be judged: not a pass
+        note = (
+            "Not fully judged: nothing that could be judged failed, but the co-channel rule "
+            "could not be applied at some points (the strongest AP's channel is unknown)."
+        )
+    else:
+        passed = True
     return Analysis(
         token=token,
         snapshot=snap,
