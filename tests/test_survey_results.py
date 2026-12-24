@@ -201,29 +201,73 @@ class RequirementEditingTests(ResultsCase):
 
 
 class OnlyTheSurveyAskedFor(ResultsCase):
-    def test_a_result_for_the_previous_survey_is_never_shown_or_saved(self):
-        release = threading.Event()
+    def test_a_calculation_for_the_previous_survey_is_stopped_and_never_shown_or_saved(self):
+        """The first survey's calculation finishes while the second one is still running;
+        its result must be dropped, not shown or saved in the meantime."""
+        events = {}
         real = an.analyse
 
-        def slow(*args, **kwargs):
-            release.wait(SAFETY_S)
-            return real(*args, **kwargs)
+        def slow(snap, *args, **kwargs):
+            events[len(snap.points)].wait(SAFETY_S)
+            return real(snap, *args, **kwargs)
 
         tab = self.make()
-        self.addCleanup(release.set)
         other = sm.blank_survey()
         other.add_point(
             sm.Point(100.0, 100.0, 1.7e9, (sm.Reading("02:00:00:00:00:01", "Z", -50, 36, "5 GHz"),))
         )
+        events[len(tab.survey.points)] = threading.Event()
+        events[len(other.points)] = threading.Event()
+        self.addCleanup(lambda: [e.set() for e in events.values()])
         with mock.patch.object(an, "analyse", slow):
             tab.show_results()
+            first = tab.results._thread
             self.assertFalse(tab.results.export_pdf(self.dir / "early.pdf"))  # still busy
             tab.set_survey(other)  # another survey replaces it while the first is calculating
-            release.set()
+            events[len(syn.demo_survey().points)].set()  # the OLD calculation finishes first
+            first.join(SAFETY_S)
+            self.assertFalse(first.is_alive())
+            tab.results.poll()
+            self.assertIsNone(tab.results.analysis)  # its result was dropped
+            self.assertTrue(tab.results.busy)  # the new survey's calculation is still running
+            self.assertFalse(tab.results.export_pdf(self.dir / "early.pdf"))
+            events[len(other.points)].set()
             wait_results(tab)
         a = tab.results.analysis
         self.assertEqual(len(a.snapshot.points), 1)
         self.assertEqual(a.token[0], id(other))
+        self.assertFalse((self.dir / "early.pdf").exists())
+
+    def test_a_finished_result_waiting_to_be_picked_up_is_dropped_when_the_survey_changes(self):
+        events = {}
+        real = an.analyse
+
+        def slow(snap, *args, **kwargs):
+            events[len(snap.points)].wait(SAFETY_S)
+            return real(snap, *args, **kwargs)
+
+        tab = self.make()
+        other = sm.blank_survey()
+        other.add_point(
+            sm.Point(100.0, 100.0, 1.7e9, (sm.Reading("02:00:00:00:00:01", "Z", -50, 36, "5 GHz"),))
+        )
+        events[len(tab.survey.points)] = threading.Event()
+        events[len(other.points)] = threading.Event()
+        self.addCleanup(lambda: [e.set() for e in events.values()])
+        with mock.patch.object(an, "analyse", slow):
+            tab.show_results()
+            first = tab.results._thread
+            events[len(tab.survey.points)].set()  # it finishes completely ...
+            first.join(SAFETY_S)
+            self.assertFalse(first.is_alive())
+            tab.set_survey(other)  # ... but the page has not picked the result up yet
+            tab.results.poll()
+            self.assertIsNone(tab.results.analysis)
+            self.assertTrue(tab.results.busy)
+            self.assertFalse(tab.results.export_pdf(self.dir / "early.pdf"))
+            events[len(other.points)].set()
+            wait_results(tab)
+        self.assertEqual(len(tab.results.analysis.snapshot.points), 1)
         self.assertFalse((self.dir / "early.pdf").exists())
 
     def test_the_pdf_is_refused_when_the_survey_changed_since_the_result(self):

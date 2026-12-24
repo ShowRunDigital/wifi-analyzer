@@ -199,9 +199,7 @@ def _check(
             fail += w
     if total == 0:
         return Check(kind, title, rule, None, None, None, None, "nothing measured", ())
-    share = _floor(100.0 * (total - fail) / total)
-    if fail > 0:
-        share = min(share, 99.9)  # never 100 % while any measured area fails
+    share = _floor(100.0 * (total - fail) / total)  # rounded down: 100.0 only if nothing fails
     return Check(
         kind,
         title,

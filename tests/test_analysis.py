@@ -150,6 +150,29 @@ class AcceptanceExamples(unittest.TestCase):
 
 
 class NeverBetterThanMeasured(unittest.TestCase):
+    def test_a_cell_that_holds_a_passing_and_a_failing_point_is_the_failing_one(self):
+        """Only that one cell is painted (the radius is smaller than a cell), so the result
+        is decided by the worst-of-cell rule alone and by nothing around it."""
+        good_readings = good_point(0, 0).readings
+        for order in (0, 1):
+            good = sm.Point(3000.0, 2000.0, 1.0, good_readings)
+            bad = sm.Point(3004.0, 2000.0, 1.0, (rd(bss(1), -90),))
+            s = sm.Survey(
+                sm.Plan(6000, 4000, None),
+                sm.Scale(10.0, "m"),
+                [good, bad] if order == 0 else [bad, good],
+                radius_m=1.0,
+                requirement=VOICE,
+            )
+            a = an.analyse(s)
+            grid = a.grids["primary"]
+            self.assertGreater(grid.cell_px, 4 * 2)
+            painted = [i for i, v in enumerate(grid.values) if v is not None]
+            self.assertEqual(painted, [grid.index_at(good.x, good.y)])
+            self.assertEqual(grid.values[painted[0]], -90.0)
+            self.assertFalse(a.checks[0].passed, order)
+            self.assertEqual(a.checks[0].share_pct, 0.0)
+
     def test_a_passing_and_a_failing_point_in_one_cell_of_a_large_plan_fail(self):
         """The review finding: on a big plan a cell is several pixels wide and two points can
         share it. The cell shows the worst, so the share can never read as a pass."""
