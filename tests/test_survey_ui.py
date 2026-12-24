@@ -729,6 +729,42 @@ class BigSurveyTests(TabCase):
         self.assertEqual(tab.view.spec.kind, hm.AP_COUNT)
         self.assertTrue(all(v is None or v == int(v) or v >= 0 for v in tab.view.grid.values))
 
+    def test_a_stale_result_is_never_shown(self):
+        tab = self.make()
+        tab.set_survey(dense_survey(900))
+        view = tab.view
+        old_gen = view._gen
+        view.set_spec(hm.LayerSpec(hm.AP_COUNT))  # a newer request
+        bogus = hm.compute_grid(
+            1200, 800, 40.0, dense_survey(3).points, hm.LayerSpec(hm.STRONGEST), 8.0
+        )
+        view._results.put((old_gen, hm.LayerSpec(hm.STRONGEST), [1.0], bogus, None))
+        view.poll()
+        self.assertIsNot(view.grid, bogus)
+        self.assertTrue(view.working)  # still waiting for the newer one
+        view.cancel_compute()
+
+    def test_cancel_reaches_a_running_worker(self):
+        from unittest import mock
+
+        stopped = threading.Event()
+
+        def slow(*args, cancel=None, **kw):
+            end = time.monotonic() + 10
+            while time.monotonic() < end:
+                if cancel():
+                    stopped.set()
+                    raise hm.Cancelled
+                time.sleep(0.01)
+            raise AssertionError("never cancelled")
+
+        tab = self.make()
+        with mock.patch.object(hm, "compute_grid", slow):
+            tab.set_survey(dense_survey(900))
+            self.assertTrue(tab.view.working)
+            tab.view.cancel_compute()
+            self.assertTrue(stopped.wait(3), "the worker was not told to stop")
+
     def test_export_of_a_big_survey_finishes_the_calculation_itself(self):
         tab = self.make()
         tab.set_survey(dense_survey(900))
