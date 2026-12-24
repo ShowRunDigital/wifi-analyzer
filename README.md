@@ -208,6 +208,11 @@ closed.
 - Channel width comes from HT and VHT Operation elements. For 6 GHz it is shown
   as unknown (the HE Operation field order is not verified). VHT "80+80" and
   "80 with a second segment" are labelled, not measured.
+- Survey: where several measured points share one map cell, the cell shows the worst of
+  them, so a failing point can mark the area up to one cell (about 0.2 to 0.5 m on typical plans,
+  larger on a very large plan) around it as failing, never the reverse.
+- Survey: at the smallest zoom on a very thin plan the map picture is scaled down without
+  smoothing, so a single cell can drop out of the picture there; zoom in or use Fit.
 - Windows may return a cached list; scan results depend on the adapter driver.
 - A scan takes about 4 seconds (the app waits; it does not use scan notifications).
 - Windows only, for live data.

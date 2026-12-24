@@ -868,3 +868,148 @@ class CoverageCacheTests(TabCase):
             tab.apply_scale((0, 0), (100, 0), 5.0, "m")
             tab.view.grab()
             self.assertEqual(m.call_count, 4)
+
+
+class ExportRaceTests(TabCase):
+    """While export_png waits for a calculation, nothing may change what gets saved."""
+
+    def slow_compute(self):
+        from unittest import mock
+
+        real = hm.compute_grid
+
+        def slow(*args, cancel=None, **kw):
+            end = time.monotonic() + 0.6
+            while time.monotonic() < end:
+                if cancel is not None and cancel():
+                    raise hm.Cancelled
+                time.sleep(0.01)
+            return real(*args, cancel=cancel, **kw)
+
+        stack = mock.patch.object(hm, "compute_grid", slow)
+        stack.start()
+        self.addCleanup(stack.stop)
+        sync = mock.patch.object(hm, "SYNC_WORK", 0)  # every survey is calculated on the worker
+        sync.start()
+        self.addCleanup(sync.stop)
+
+    def export_with(self, change, expect_saved=False):
+        """Export a demo survey; run `change(tab)` 150 ms into the wait."""
+        from PySide6.QtCore import QTimer
+
+        self.slow_compute()
+        tab = self.make(survey=syn.demo_survey())
+        self.assertTrue(tab.view.working)
+        QTimer.singleShot(150, lambda: change(tab))
+        with tempfile.TemporaryDirectory(prefix="wf-survey-15-") as d:
+            png = Path(d) / "a.png"
+            ok = tab.export_png(png)
+            self.assertEqual(ok, expect_saved)
+            self.assertEqual(png.exists(), expect_saved)
+            if not expect_saved:
+                self.assertIn("not saved", tab.message.text())
+                self.assertNotIn("Saved a.png", tab.message.text())
+            return tab
+
+    def test_opening_another_survey_during_the_wait_does_not_save_the_new_one(self):
+        other = sm.blank_survey()
+        other.add_point(sm.Point(100.0, 100.0, 1.0, ()))
+        tab = self.export_with(lambda t: t.set_survey(other))
+        self.assertIs(tab.survey, other)
+        self.assertIn("changed", tab.message.text())
+
+    def test_every_route_that_changes_the_survey_or_the_view_aborts_the_export(self):
+        routes = {
+            "another layer": lambda t: t.set_layer(hm.OVERLAP),
+            "level": lambda t: t.level_spin.setValue(-55),
+            "radius": lambda t: t.radius_spin.setValue(3.0),
+            "scale": lambda t: t.apply_scale((0, 0), (100, 0), 7.0, "m"),
+            "a point added": lambda t: (
+                t.survey.add_point(sm.Point(9.0, 9.0, 1.0, ())),
+                t.view.refresh(),
+            ),
+            "plan replaced": lambda t: t.set_survey(sm.blank_survey()),
+            "file opened": lambda t: t.set_survey(syn.demo_survey()),  # a different object
+        }
+        for name, change in routes.items():
+            with self.subTest(name):
+                self.export_with(change)
+
+    def test_actions_that_would_change_the_points_are_refused_while_waiting(self):
+        results = {}
+
+        def try_everything(tab):
+            tab.select_point(0)
+            results["delete"] = tab.delete_selected()
+            results["undo"] = tab.undo()
+            tab.begin_scale()
+            results["scale_mode"] = tab.view.mode
+            tab.on_blank()  # would replace the survey
+            results["survey_kept"] = tab.survey is first
+
+        self.slow_compute()
+        first = syn.demo_survey()
+        tab = self.make(survey=first)
+        n = len(first.points)
+        from PySide6.QtCore import QTimer
+
+        QTimer.singleShot(150, lambda: try_everything(tab))
+        with tempfile.TemporaryDirectory(prefix="wf-survey-15-") as d:
+            self.assertTrue(tab.export_png(Path(d) / "a.png"))  # nothing changed: it is saved
+        self.assertEqual(
+            results, {"delete": False, "undo": False, "scale_mode": "measure", "survey_kept": True}
+        )
+        self.assertEqual(len(tab.survey.points), n)
+
+    def test_a_change_that_leaves_the_survey_and_view_as_they_were_does_not_abort(self):
+        # setting a control to the value it already has changes nothing
+        tab = self.export_with(
+            lambda t: t.level_spin.setValue(t.survey.level_dbm), expect_saved=True
+        )
+        self.assertIn("Saved a.png", tab.message.text())
+
+    def test_the_controls_that_change_things_are_disabled_during_the_wait(self):
+        from PySide6.QtCore import QTimer
+
+        seen = {}
+
+        def probe(tab):
+            seen["off"] = [
+                not w.isEnabled()
+                for w in (
+                    tab.btn_open,
+                    tab.btn_plan,
+                    tab.btn_blank,
+                    tab.btn_scale,
+                    tab.btn_undo,
+                    tab.btn_delete,
+                    tab.btn_png,
+                    tab.layer_box,
+                    tab.level_spin,
+                    tab.radius_spin,
+                )
+            ]
+            seen["measure"] = tab.start_measurement(50.0, 50.0)
+            seen["scan_calls"] = len(self.scanner.calls)
+
+        self.slow_compute()
+        tab = self.make(survey=syn.demo_survey())
+        QTimer.singleShot(150, lambda: probe(tab))
+        with tempfile.TemporaryDirectory(prefix="wf-survey-15-") as d:
+            self.assertTrue(tab.export_png(Path(d) / "a.png"))
+        self.assertTrue(all(seen["off"]), seen)
+        self.assertFalse(seen["measure"])
+        self.assertEqual(seen["scan_calls"], 0)
+        self.assertTrue(tab.btn_open.isEnabled() and tab.level_spin.isEnabled())  # restored
+        self.assertTrue(tab.layer_box.isEnabled() and tab.radius_spin.isEnabled())
+
+    def test_closing_the_window_during_the_wait_ends_it_without_saving(self):
+        from PySide6.QtCore import QTimer
+
+        self.slow_compute()
+        tab = self.make(survey=syn.demo_survey())
+        QTimer.singleShot(150, tab.shutdown)
+        with tempfile.TemporaryDirectory(prefix="wf-survey-15-") as d:
+            png = Path(d) / "a.png"
+            self.assertFalse(tab.export_png(png))
+            self.assertFalse(png.exists())

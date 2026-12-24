@@ -245,6 +245,7 @@ class SurveyTab(QWidget):
         self._stop = threading.Event()
         self._token = 0
         self._pending: dict | None = None
+        self._exporting = False  # export_png is waiting for the heatmap
         self._thread: threading.Thread | None = None  # the last scan worker, maybe still running
         self._scale_points: list[tuple[float, float]] = []
         self._build()
@@ -438,12 +439,19 @@ class SurveyTab(QWidget):
         self._apply_spec()
         self._show_default_hint()
 
+    def _busy(self) -> bool:
+        """A measurement or an export is in progress: nothing may change the survey or view."""
+        return self.is_measuring() or self._exporting
+
     def _update_buttons(self) -> None:
-        busy = self.is_measuring()
+        busy = self._busy()
         self.btn_undo.setEnabled(self.survey.can_undo and not busy)
         self.btn_delete.setEnabled(self.view.selected is not None and not busy)
         for b in (self.btn_plan, self.btn_blank, self.btn_open, self.btn_scale):
             b.setEnabled(not busy)
+        self.btn_png.setEnabled(not self._exporting)
+        for w in (self.layer_box, self.key_box, self.level_spin, self.radius_spin):
+            w.setEnabled(not self._exporting)
 
     def say(self, text: str, location_button: bool = False) -> None:
         self.message.setText(text)
@@ -500,6 +508,9 @@ class SurveyTab(QWidget):
 
     def start_measurement(self, x: float, y: float) -> bool:
         """Start one measurement at plan position (x, y). Returns False if it did not start."""
+        if self._exporting:
+            self.say("A picture is being saved. Wait for it before measuring.")
+            return False
         if self.is_measuring():
             self.say("A measurement is already running. Stay where you are until it finishes.")
             return False
@@ -607,7 +618,7 @@ class SurveyTab(QWidget):
 
     def delete_selected(self) -> bool:
         i = self.view.selected
-        if i is None or self.is_measuring() or not 0 <= i < len(self.survey.points):
+        if i is None or self._busy() or not 0 <= i < len(self.survey.points):
             return False
         self.survey.remove_point(i)
         self._after_points_changed()
@@ -615,7 +626,7 @@ class SurveyTab(QWidget):
         return True
 
     def undo(self) -> bool:
-        if self.is_measuring():
+        if self._busy():
             return False
         what = self.survey.undo()
         if what is None:
@@ -627,7 +638,7 @@ class SurveyTab(QWidget):
 
     # ------------------------------------------------------------------- scale
     def begin_scale(self) -> None:
-        if self.is_measuring():
+        if self._busy():
             return
         self._scale_points = []
         self.view.scale_marks = []
@@ -697,12 +708,12 @@ class SurveyTab(QWidget):
         self._load_into_ui()
 
     def on_blank(self) -> None:
-        if self.is_measuring() or not self.confirm_discard("start a blank grid"):
+        if self._busy() or not self.confirm_discard("start a blank grid"):
             return
         self.set_survey(sm.blank_survey())
 
     def on_choose_plan(self) -> None:
-        if self.is_measuring() or not self.confirm_discard("load a new floor plan"):
+        if self._busy() or not self.confirm_discard("load a new floor plan"):
             return
         path = self.prompts.open_plan(self)
         if path:
@@ -722,7 +733,7 @@ class SurveyTab(QWidget):
         return True
 
     def on_open(self) -> None:
-        if self.is_measuring() or not self.confirm_discard("open another survey"):
+        if self._busy() or not self.confirm_discard("open another survey"):
             return
         path = self.prompts.open_survey(self)
         if path:
@@ -771,15 +782,34 @@ class SurveyTab(QWidget):
         if path:
             self.export_png(path)
 
+    def _export_token(self) -> tuple:
+        """Everything the exported picture depends on. If it differs afterwards, the picture
+        would show something other than what was asked for."""
+        s, v = self.survey, self.view
+        return (id(s), v._gen, v.spec, s.plan, s.scale, s.radius_m, s.level_dbm, tuple(s.points))
+
     def export_png(self, path: Path | str) -> bool:
-        """Save the heatmap picture. If the map is still being calculated, wait for it with
-        the window still working (and say so); False if it was stopped or failed meanwhile."""
+        """Save the heatmap picture of the survey, layer and settings as they are now.
+
+        If the map is still being calculated this waits for it with the window still working
+        (and says so). The picture is only written if nothing that it shows changed meanwhile:
+        the controls that could change it are disabled, and anything that still got through (a
+        survey opened by code, say) is caught by comparing the token taken at the start."""
+        token = self._export_token()
         if self.view.working:
-            self.btn_png.setEnabled(False)  # one export at a time while it waits
+            self._exporting = True
+            self._update_buttons()
             try:
-                done = self._wait_for_heatmap(Path(path).name)
+                done = self._wait_for_heatmap(Path(path).name, token)
             finally:
-                self.btn_png.setEnabled(True)
+                self._exporting = False
+                self._update_buttons()
+            if self._export_token() != token:
+                self.say(
+                    "The picture was not saved: the survey or the layer changed while it was "
+                    "waiting for the heatmap. Export again."
+                )
+                return False
             if not done:
                 if not self.message.text().startswith("The heatmap could not"):
                     self.say("The picture was not saved: the heatmap calculation was stopped.")
@@ -791,8 +821,9 @@ class SurveyTab(QWidget):
         self.say(f"Saved {Path(path).name}")
         return True
 
-    def _wait_for_heatmap(self, name: str) -> bool:
-        """Run the event loop until the calculation in progress ends. True if a map is ready."""
+    def _wait_for_heatmap(self, name: str, token: tuple) -> bool:
+        """Run the event loop until the calculation in progress ends, or until something the
+        picture depends on changes. True if a map for the original request is ready."""
         loop = QEventLoop()
 
         def changed(working: bool) -> None:
@@ -801,7 +832,7 @@ class SurveyTab(QWidget):
 
         self.view.working_changed.connect(changed)
         try:
-            while self.view.working:
+            while self.view.working and self._export_token() == token:
                 self.say(
                     f"{name} will be saved when the heatmap calculation for "
                     f"{len(self.survey.points)} points finishes. The window keeps working."
@@ -809,7 +840,7 @@ class SurveyTab(QWidget):
                 loop.exec()
         finally:
             self.view.working_changed.disconnect(changed)
-        return self.view.grid is not None
+        return self.view.grid is not None and self._export_token() == token
 
     def on_export_csv(self) -> None:
         path = self.prompts.save_csv(self, "survey-points.csv")
