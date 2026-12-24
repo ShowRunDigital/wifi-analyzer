@@ -197,6 +197,86 @@ class HostileFileTests(unittest.TestCase):
         for why, fn in cases.items():
             self.refuse(mutate(fn), why)
 
+    def test_huge_integers_in_any_number_field_are_a_clean_refusal(self):
+        big = 10**400  # does not fit a float
+        fields = {
+            "x": lambda d: d["points"][0].update(x=big),
+            "y": lambda d: d["points"][0].update(y=big),
+            "time": lambda d: d["points"][0].update(time=big),
+            "ignored_old": lambda d: d["points"][0].update(ignored_old=big),
+            "age_unknown": lambda d: d["points"][0].update(age_unknown=big),
+            "rssi": lambda d: d["points"][0]["readings"][0].update(rssi_dbm=big),
+            "channel": lambda d: d["points"][0]["readings"][0].update(channel=big),
+            "px_per_m": lambda d: d["scale"].update(px_per_m=big),
+            "radius_m": lambda d: d.update(radius_m=big),
+            "level_dbm": lambda d: d.update(level_dbm=big),
+            "width": lambda d: d["plan"].update(width=big),
+            "height": lambda d: d["plan"].update(height=big),
+            "schema": lambda d: d.update(schema=big),
+            "negative": lambda d: d["points"][0].update(x=-big),
+        }
+        for name, fn in fields.items():
+            self.refuse(mutate(fn), name)
+
+    def test_booleans_are_refused_in_number_fields_too(self):
+        # True is 1 and False is 0: inside every range, so only a type check can refuse them
+        fields = {
+            "x": lambda d: d["points"][0].update(x=True),
+            "y": lambda d: d["points"][0].update(y=False),
+            "time": lambda d: d["points"][0].update(time=True),
+            "px_per_m": lambda d: d["scale"].update(px_per_m=True),
+            "radius_m": lambda d: d.update(radius_m=True),
+            "level": lambda d: d.update(level_dbm=False),
+            "ignored_old": lambda d: d["points"][0].update(ignored_old=True),
+            "width": lambda d: d["plan"].update(width=True),
+        }
+        for name, fn in fields.items():
+            self.refuse(mutate(fn), name)
+
+    def test_nothing_but_survey_file_error_ever_escapes(self):
+        import random
+
+        rng = random.Random(11)
+        doc = json.loads(survey_file.dumps(sample_survey()))
+        junk = [
+            None,
+            True,
+            False,
+            0,
+            -1,
+            10**400,
+            1e308,
+            "",
+            "x" * 70,
+            [],
+            {},
+            [None],
+            2.5,
+            "02:00",
+        ]
+
+        def paths(node, prefix=()):
+            yield prefix
+            if isinstance(node, dict):
+                for k, v in node.items():
+                    yield from paths(v, (*prefix, k))
+            elif isinstance(node, list):
+                for i, v in enumerate(node):
+                    yield from paths(v, (*prefix, i))
+
+        all_paths = [p for p in paths(doc) if p]
+        for _ in range(400):
+            copy = json.loads(json.dumps(doc))
+            path = rng.choice(all_paths)
+            node = copy
+            for step in path[:-1]:
+                node = node[step]
+            node[path[-1]] = rng.choice(junk)
+            try:
+                survey_file.loads(json.dumps(copy))
+            except survey_file.SurveyFileError:
+                pass  # refused cleanly; a few mutations are valid and load fine
+
     def test_too_many_points_and_readings(self):
         with mock.patch.object(survey_file, "MAX_POINTS", 1):
             self.refuse(survey_file.dumps(sample_survey()), "points")
@@ -296,10 +376,12 @@ class FreshnessTests(unittest.TestCase):
         self.assertEqual([r.bssid[-2:] for r in got.readings], ["01", "03", "04"])
         self.assertEqual((got.ignored_old, got.age_unknown), (1, 2))
 
-    def test_slack_for_clock_rounding(self):
-        near = rec(ts=filetime(self.REQ - 0.5))
-        got = survey_measure.readings_from_records([near], self.REQ, self.NOW)
-        self.assertEqual(len(got.readings), 1)
+    def test_slack_covers_clock_granularity_only(self):
+        self.assertLessEqual(survey_measure.SLACK_S, 0.1)
+        for ago, kept in ((0.05, 1), (0.5, 0), (1.0, 0)):
+            old = rec(ts=filetime(self.REQ - ago))
+            got = survey_measure.readings_from_records([old], self.REQ, self.NOW)
+            self.assertEqual(len(got.readings), kept, ago)
 
     def test_duplicate_bssid_keeps_the_strongest(self):
         a, b = rec(rssi=-70), rec(rssi=-48)

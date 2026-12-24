@@ -25,7 +25,13 @@ from .survey_model import MAX_SSID_CHARS, Reading
 from .wlan_api import WlanError
 
 FILETIME_EPOCH_OFFSET = 116_444_736_000_000_000  # 100 ns ticks from 1601 to 1970
-SLACK_S = 1.0  # tolerated clock difference between the click and an entry's timestamp
+# Tolerated difference between the click time (Python's clock) and an entry's host timestamp.
+# Both come from the same machine's clock, and the click is taken before the scan is requested,
+# so an entry refreshed by this scan is stamped at or after the click. The slack only covers
+# clock granularity: the Windows system clock ticks about every 15.6 ms, so 0.1 s is a few
+# ticks. Anything stamped earlier than that predates the click and is dropped. (The 15.6 ms
+# tick is from general Windows knowledge, not measured here.)
+SLACK_S = 0.1
 PLAUSIBLE_PAST_S = 7 * 24 * 3600.0
 PLAUSIBLE_FUTURE_S = 300.0
 MAX_WAIT_S = 30.0  # longest wait for the scan rate limit before giving up

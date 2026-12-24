@@ -76,7 +76,10 @@ def _int(value: Any, what: str, lo: int, hi: int) -> int:
 def _num(value: Any, what: str, lo: float, hi: float) -> float:
     if isinstance(value, bool) or not isinstance(value, int | float):
         _fail(f"{what} must be a number.")
-    value = float(value)
+    try:
+        value = float(value)
+    except OverflowError:  # an integer too big for a float
+        _fail(f"{what} must be a finite number from {lo:g} to {hi:g}.")
     if not math.isfinite(value) or not lo <= value <= hi:
         _fail(f"{what} must be a finite number from {lo:g} to {hi:g}.")
     return value
@@ -218,7 +221,13 @@ def loads(text: str) -> sm.Survey:
         _fail("The file is nested too deeply to be a survey.")
     except ValueError:
         _fail("The file is not valid JSON, so it is not a survey file.")
-    return survey_from_doc(doc)
+    try:
+        return survey_from_doc(doc)
+    except SurveyFileError:
+        raise
+    except (OverflowError, ValueError, TypeError, KeyError, RecursionError, MemoryError):
+        # Safety net: whatever a hostile file provokes, the caller only ever sees one type.
+        _fail("The file holds values this program cannot use, so it is not a valid survey.")
 
 
 def survey_to_doc(survey: sm.Survey) -> dict[str, Any]:

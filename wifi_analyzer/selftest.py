@@ -105,7 +105,7 @@ def _check_demo() -> None:
 def _check_heatmap() -> None:
     def at(x_m: float, *rssi: int) -> sm.Point:
         readings = tuple(
-            sm.Reading(f"02:00:00:00:00:{i:02x}", "Corp", r, 36, "5 GHz")
+            sm.Reading(f"02:00:00:00:{i:02x}:01", "Corp", r, 36, "5 GHz")
             for i, r in enumerate(rssi)
         )
         return sm.Point(x_m * 40.0, 40.0, 1.0, readings)
@@ -116,7 +116,7 @@ def _check_heatmap() -> None:
     mid = grid.value_at(5.0 * 40.0, 40.0)
     assert mid is not None and abs(mid - -60.0) <= 3.0, mid  # a cell, so near the midpoint
     assert grid.value_at(790.0, 190.0) is None, "painted beyond the radius"
-    only_first = hm.LayerSpec(hm.AP, key="02:00:00:00:00:01")
+    only_first = hm.LayerSpec(hm.AP, key="02:00:00:00:01:01")
     assert hm.point_value(only_first, b) == sm.NOT_HEARD_DBM, "not heard must be a value"
     assert hm.point_value(hm.LayerSpec(hm.SECOND), a) == -70
 

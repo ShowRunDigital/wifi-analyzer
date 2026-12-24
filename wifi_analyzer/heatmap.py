@@ -7,12 +7,21 @@ A cell with no measured point within the radius gets no value at all, so coverag
 invented far from where someone stood. A network not heard at a point counts as NOT_HEARD_DBM
 there: that is a measurement, so it pulls the surface down like any other value.
 
+Access points: one radio can advertise several SSIDs, each with its own BSSID. For "second
+strongest AP", "APs at or above a level" and "co-channel overlap" those BSSIDs are grouped
+into one AP by ap_key(): same band, same channel, and BSSIDs that are identical except for
+the last hex digit. THIS IS AN ASSUMPTION about how vendors number multi-SSID radios, not
+something the beacon says. ap_key() is the one place to change it (AP_NAME_OVERRIDES maps a
+BSSID to an AP name and wins over the heuristic). The one-AP and one-SSID layers still
+work on single BSSIDs and SSIDs as heard.
+
 The grid is coarse on purpose (at most MAX_CELLS cells); the picture is drawn smoothed. Points
 are bucketed so each cell only looks at nearby points.
 """
 
 from __future__ import annotations
 
+import bisect
 import math
 from dataclasses import dataclass
 
@@ -27,9 +36,20 @@ OVERLAP = "overlap"
 
 MAX_CELLS = 12_000
 FADE_FRACTION = 0.25  # the painted edge fades over the last quarter of the radius
+MIN_FADE = 0.4  # ...but never fainter than this, so weak cells stay visibly painted
+THIN_ABOVE = 600  # with more points than this, points closer than THIN_FRACTION * radius merge
+THIN_FRACTION = 0.25  # (averaged, for the picture only) so a huge survey stays quick
 
-DBM_LEGEND = (-90.0, -30.0)  # colour scale ends for signal layers
-COUNT_LEGEND = (0.0, 6.0)
+# Colour bands. dBm layers have four bands split at the pass level (below level-10, below the
+# level, below level+10, above); count layers split at 0, 1, 2 and 3 or more. Single-hue blue
+# from the dataviz reference ramp (steps 200, 350, 550, 700; reversed on dark paper, steps 600,
+# 450, 250, 100). They were picked so that adjacent bands differ by CIELAB dE76 >= 13 after
+# compositing at HEAT_ALPHA, also under protan, deutan and tritan simulation (tests check it).
+BAND_HEX_LIGHT = ("#9dc8f7", "#519ced", "#1b64be", "#0e3d7e")
+BAND_HEX_DARK = ("#1757ac", "#257de0", "#84b9f3", "#cce3fd")
+PAPER_LIGHT, PAPER_DARK = "#ffffff", "#191919"
+HEAT_ALPHA = 0.85
+N_BANDS = 4
 
 
 @dataclass(frozen=True)
@@ -60,13 +80,32 @@ class LayerSpec:
     level_dbm: int = -67
 
 
-def _best_per_ap(point: Point) -> list[Reading]:
+AP_NAME_OVERRIDES: dict[str, str] = {}  # BSSID -> AP name; wins over the heuristic in ap_key
+
+
+def ap_key(r: Reading) -> str:
+    """Which physical AP a reading belongs to. See the module docstring: an assumption."""
+    name = AP_NAME_OVERRIDES.get(r.bssid)
+    if name is not None:
+        return "name:" + name
+    return f"{r.band}|{r.channel}|{r.bssid[:-1]}"
+
+
+def _best_per_bssid(point: Point) -> list[Reading]:
     best: dict[str, Reading] = {}
     for r in point.readings:
         old = best.get(r.bssid)
         if old is None or r.rssi_dbm > old.rssi_dbm:
             best[r.bssid] = r
     return sorted(best.values(), key=lambda r: (-r.rssi_dbm, r.bssid))
+
+
+def _best_per_ap(point: Point) -> list[Reading]:
+    """The strongest reading of each AP (BSSIDs grouped by ap_key), strongest AP first."""
+    best: dict[str, Reading] = {}
+    for r in _best_per_bssid(point):  # already strongest first
+        best.setdefault(ap_key(r), r)
+    return list(best.values())
 
 
 def heard(spec: LayerSpec, point: Point) -> bool:
@@ -90,11 +129,11 @@ def point_value(spec: LayerSpec, point: Point) -> float:
     if spec.kind == SECOND:
         return float(aps[1].rssi_dbm) if len(aps) >= 2 else float(NOT_HEARD_DBM)
     if spec.kind == NETWORK:
-        got = [r.rssi_dbm for r in aps if r.ssid == spec.key]
+        got = [r.rssi_dbm for r in point.readings if r.ssid == spec.key]
         return float(max(got)) if got else float(NOT_HEARD_DBM)
-    if spec.kind == AP:
-        got = [r.rssi_dbm for r in aps if r.bssid == spec.key]
-        return float(got[0]) if got else float(NOT_HEARD_DBM)
+    if spec.kind == AP:  # one BSSID, as heard
+        got = [r.rssi_dbm for r in point.readings if r.bssid == spec.key]
+        return float(max(got)) if got else float(NOT_HEARD_DBM)
     if spec.kind == AP_COUNT:
         return float(sum(1 for r in aps if r.rssi_dbm >= spec.level_dbm))
     if spec.kind == OVERLAP:
@@ -126,10 +165,52 @@ def format_value(spec: LayerSpec, value: float | None) -> str:
 
 
 def legend(spec: LayerSpec) -> tuple[float, float, str]:
-    """(low end, high end, unit) of the colour scale."""
+    """(low, high, unit): the range the bands span, for display. The bands are in band_edges."""
     info = LAYERS[spec.kind]
-    lo, hi = DBM_LEGEND if info.signal else COUNT_LEGEND
-    return lo, hi, info.unit
+    edges = band_edges(spec)
+    return edges[0], edges[-1], info.unit
+
+
+def band_edges(spec: LayerSpec) -> list[float]:
+    """The N_BANDS - 1 values that split the bands (a value on an edge is in the upper band)."""
+    if LAYERS[spec.kind].signal:
+        lv = float(spec.level_dbm)
+        return [lv - 10, lv, lv + 10]
+    return [0.5, 1.5, 2.5]
+
+
+def band_index(spec: LayerSpec, value: float) -> int:
+    return bisect.bisect_right(band_edges(spec), value)
+
+
+def band_labels(spec: LayerSpec) -> list[str]:
+    e = band_edges(spec)
+    if LAYERS[spec.kind].signal:
+        i = [round(x) for x in e]
+        return [
+            f"below {i[0]}",
+            f"{i[0]} to {i[1] - 1}",
+            f"{i[1]} to {i[2] - 1}",
+            f"{i[2]} or more",
+        ]
+    return ["0", "1", "2", "3 or more"]
+
+
+def band_failing(spec: LayerSpec, band: int) -> bool:
+    """Bands below the pass level (signal layers only): the first two."""
+    return LAYERS[spec.kind].signal and band < 2
+
+
+def _rgb(hexcolor: str) -> tuple[int, int, int]:
+    return int(hexcolor[1:3], 16), int(hexcolor[3:5], 16), int(hexcolor[5:7], 16)
+
+
+def band_rgb(band: int, dark_paper: bool) -> tuple[int, int, int]:
+    """The opaque colour a band shows as: its ramp colour at HEAT_ALPHA over the paper."""
+    fg = _rgb((BAND_HEX_DARK if dark_paper else BAND_HEX_LIGHT)[band])
+    bg = _rgb(PAPER_DARK if dark_paper else PAPER_LIGHT)
+    r, g, b = (round(f * HEAT_ALPHA + k * (1 - HEAT_ALPHA)) for f, k in zip(fg, bg, strict=True))
+    return r, g, b
 
 
 def networks(points: list[Point]) -> list[str]:
@@ -170,6 +251,20 @@ def idw(
     return num / den, math.sqrt(nearest)
 
 
+def thin(
+    samples: list[tuple[float, float, float]], size_px: float
+) -> list[tuple[float, float, float]]:
+    """Average samples that fall in the same size_px square (keeps the work bounded)."""
+    bins: dict[tuple[int, int], list[float]] = {}
+    for x, y, v in samples:
+        acc = bins.setdefault((int(x // size_px), int(y // size_px)), [0.0, 0.0, 0.0, 0.0])
+        acc[0] += x
+        acc[1] += y
+        acc[2] += v
+        acc[3] += 1
+    return [(a[0] / a[3], a[1] / a[3], a[2] / a[3]) for a in bins.values()]
+
+
 @dataclass(frozen=True)
 class HeatGrid:
     cols: int
@@ -203,6 +298,8 @@ def compute_grid(
     cell = max(1, math.ceil(math.sqrt(plan_w * plan_h / max_cells)))
     cols, rows = math.ceil(plan_w / cell), math.ceil(plan_h / cell)
     samples = [(p.x, p.y, point_value(spec, p)) for p in points]
+    if len(samples) > THIN_ABOVE:
+        samples = thin(samples, radius_px * THIN_FRACTION)
 
     # Bucket the samples in squares of one radius; a cell only needs its 3 x 3 neighbourhood.
     buckets: dict[tuple[int, int], list[tuple[float, float, float]]] = {}

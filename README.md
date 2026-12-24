@@ -150,9 +150,19 @@ Licences: PySide6 and Qt are used under the GPL-3.0, like this project. See
   the colour scale -90 to -30 dBm, the -100 dBm stand-in for "not heard", and the
   hatch for failing areas. Change the level and radius in the tab; they are saved in the
   survey file. The AP-count and co-channel layers use the same level.
-- **Colour**: a one-hue blue sequential ramp (colour-blind safe); weak is pale on light
-  paper. Failing areas also carry a hatch, so colour is never the only cue. Floor plans are
-  drawn on their own (light) paper in both Windows themes.
+- **Colour**: four bands of a one-hue blue ramp, split at the pass level so there is a
+  visible step there (below level-10, below the level, below level+10, above; for the
+  count layers 0, 1, 2, 3 or more). Light paper uses pale for weak; dark paper reverses the
+  ramp. The legend swatches are composited exactly like the map. The bands differ by at
+  least 13 CIELAB units from each other and from the paper, also under protanopia,
+  deuteranopia and tritanopia simulation (a test checks this). Areas below the pass level
+  also carry a hatch, so colour is never the only cue. Floor plans are drawn on their own
+  (light) paper in both Windows themes; a blank grid follows the theme.
+- **Radius is a hard limit**: colour is clipped to circles of the radius around the
+  points, whatever the grid cell size.
+- **Large surveys**: above 600 points, points closer than a quarter of the radius are
+  averaged for the picture (the saved points and the CSV are untouched), which keeps
+  5000 points to about a quarter of a second.
 - **Survey file** (`.wfsurvey`): versioned JSON with the floor plan embedded as PNG. Opening
   treats the file as untrusted: size limits, strict types, finite numbers, no unknown
   fields, nothing is ever executed. A file saved by a newer version is refused with a
@@ -174,6 +184,12 @@ closed.
   no packet capture. The survey maps what this adapter hears at the points you measure;
   it does not place APs, predict coverage or produce reports.
 - Survey: stop-and-measure only (no continuous walk); floor plans are images, not PDF.
+- Survey AP counting is an **assumption**: for the second-best AP, AP count and co-channel
+  overlap layers, BSSIDs on the same band and channel whose addresses differ only in the
+  last hex digit are counted as one AP (one radio with several SSIDs). The beacon does not
+  say this; the rule lives in one function (`heatmap.ap_key`) so a BSSID-to-AP-name list can
+  override it. Overlap counts only the same band and channel: **adjacent-channel and
+  channel-width overlap are not counted.**
 - Channel width comes from HT and VHT Operation elements. For 6 GHz it is shown
   as unknown (the HE Operation field order is not verified). VHT "80+80" and
   "80 with a second segment" are labelled, not measured.

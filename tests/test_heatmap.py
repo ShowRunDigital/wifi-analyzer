@@ -4,6 +4,7 @@ import math
 import random
 import time
 import unittest
+from unittest import mock
 
 from wifi_analyzer import heatmap as hm
 from wifi_analyzer.survey_model import NOT_HEARD_DBM, Point, Reading
@@ -19,9 +20,9 @@ def pt(x_m, y_m, *readings):
     return Point(x=x_m * PX_PER_M, y=y_m * PX_PER_M, time=1.0, readings=tuple(readings))
 
 
-A = "02:00:00:00:00:0a"
-B = "02:00:00:00:00:0b"
-C = "02:00:00:00:00:0c"
+A = "02:00:00:00:0a:01"
+B = "02:00:00:00:0b:01"
+C = "02:00:00:00:0c:01"
 
 
 class InterpolationTests(unittest.TestCase):
@@ -103,7 +104,7 @@ class GridTests(unittest.TestCase):
         points = []
         for _ in range(300):
             readings = [
-                rd(f"02:00:00:00:01:{i:02x}", rng.randint(-90, -40), channel=36 + 4 * (i % 6))
+                rd(f"02:00:00:00:{i:02x}:01", rng.randint(-90, -40), channel=36 + 4 * (i % 6))
                 for i in range(25)
             ]
             points.append(pt(rng.uniform(0, 58), rng.uniform(0, 38), *readings))
@@ -115,6 +116,196 @@ class GridTests(unittest.TestCase):
             self.assertLess(took, 2.5, f"{spec.kind}: {took:.2f} s")
 
 
+def lin(c):
+    c /= 255
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def unlin(c):
+    c = max(0.0, min(1.0, c))
+    return 255 * (12.92 * c if c <= 0.0031308 else 1.055 * c ** (1 / 2.4) - 0.055)
+
+
+def lab(rgb):
+    r, g, b = (lin(x) for x in rgb)
+    xyz = (
+        (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047,
+        0.2126 * r + 0.7152 * g + 0.0722 * b,
+        (0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.08883,
+    )
+    f = [t ** (1 / 3) if t > 0.008856 else 7.787 * t + 16 / 116 for t in xyz]
+    return 116 * f[1] - 16, 500 * (f[0] - f[1]), 200 * (f[1] - f[2])
+
+
+# Machado et al. 2009, severity 1.0, applied in linear RGB
+CVD = {
+    "normal": None,
+    "protan": (
+        (0.152286, 1.052583, -0.204868),
+        (0.114503, 0.786281, 0.099216),
+        (-0.003882, -0.048116, 1.051998),
+    ),
+    "deutan": (
+        (0.367322, 0.860646, -0.277968),
+        (0.280085, 0.672501, 0.047413),
+        (-0.011820, 0.042940, 0.968881),
+    ),
+    "tritan": (
+        (1.255528, -0.076749, -0.178779),
+        (-0.078411, 0.930809, 0.147602),
+        (0.004733, 0.691367, 0.303900),
+    ),
+}
+
+
+def seen(rgb, kind):
+    m = CVD[kind]
+    if m is None:
+        return rgb
+    lr = [lin(x) for x in rgb]
+    return tuple(unlin(sum(m[i][j] * lr[j] for j in range(3))) for i in range(3))
+
+
+def delta_e(a, b, kind="normal"):
+    return math.dist(lab(seen(a, kind)), lab(seen(b, kind)))
+
+
+def min_separation(bands, paper):
+    """Smallest CIELAB difference between any two bands, and between paper and the weakest."""
+    worst = math.inf
+    for kind in CVD:
+        for i, a in enumerate(bands):
+            worst = min(worst, delta_e(paper, a, kind) if i == 0 else math.inf)
+            for b in bands[i + 1 :]:
+                worst = min(worst, delta_e(a, b, kind))
+    return worst
+
+
+class ColourScaleTests(unittest.TestCase):
+    MIN_DE = 13.0
+
+    def shown(self, dark):
+        return [hm.band_rgb(i, dark) for i in range(hm.N_BANDS)]
+
+    def test_bands_are_distinguishable_on_white_and_dark_paper_also_for_colour_blind(self):
+        for dark, paper in ((False, hm.PAPER_LIGHT), (True, hm.PAPER_DARK)):
+            rgb = tuple(int(paper[i : i + 2], 16) for i in (1, 3, 5))
+            self.assertGreaterEqual(min_separation(self.shown(dark), rgb), self.MIN_DE, dark)
+
+    def test_weak_strong_and_pass_level_probes_fall_in_three_different_bands(self):
+        spec = hm.LayerSpec(hm.STRONGEST, level_dbm=-67)
+        bands = [hm.band_index(spec, v) for v in (-80.0, -67.0, -55.0)]
+        self.assertEqual(len(set(bands)), 3)
+        self.assertEqual(hm.band_index(spec, -67.0), 2)  # the pass level starts a band
+        self.assertEqual(hm.band_index(spec, -67.01), 1)  # and the band below it is failing
+        for dark in (False, True):
+            rgb = self.shown(dark)
+            for i, j in ((0, 1), (1, 2), (2, 3)):
+                for kind in CVD:
+                    self.assertGreaterEqual(delta_e(rgb[i], rgb[j], kind), self.MIN_DE)
+
+    def test_failing_bands_are_exactly_those_below_the_level(self):
+        spec = hm.LayerSpec(hm.STRONGEST, level_dbm=-60)
+        for v in (-100.0, -75.0, -60.5, -60.0, -40.0):
+            self.assertEqual(hm.band_failing(spec, hm.band_index(spec, v)), hm.failing(spec, v), v)
+
+    def test_the_checker_bites_on_a_bad_palette(self):
+        bad = [(100, 150, 240), (101, 151, 240), (30, 70, 140), (14, 61, 126)]
+        self.assertLess(min_separation(bad, (255, 255, 255)), self.MIN_DE)
+        pale = [(250, 252, 255), *self.shown(False)[1:]]
+        self.assertLess(min_separation(pale, (255, 255, 255)), self.MIN_DE)
+
+    def test_labels_have_one_entry_per_band_and_follow_the_level(self):
+        a = hm.band_labels(hm.LayerSpec(hm.STRONGEST, level_dbm=-67))
+        b = hm.band_labels(hm.LayerSpec(hm.STRONGEST, level_dbm=-60))
+        self.assertEqual((len(a), len(b)), (hm.N_BANDS, hm.N_BANDS))
+        self.assertNotEqual(a, b)
+        self.assertEqual(len(hm.band_labels(hm.LayerSpec(hm.OVERLAP))), hm.N_BANDS)
+
+
+class ApGroupingTests(unittest.TestCase):
+    X = ("02:11:22:33:44:50", "02:11:22:33:44:51", "02:11:22:33:44:5f")  # one radio, 3 SSIDs
+    Y = "02:aa:bb:cc:dd:10"  # a neighbour on the same channel
+    Z = "02:aa:bb:cc:ee:10"  # another AP on a different channel
+
+    def point(self):
+        return pt(
+            1,
+            1,
+            rd(self.X[0], -50, "Corp", 36),
+            rd(self.X[1], -50, "Guest", 36),
+            rd(self.X[2], -51, "IoT", 36),
+            rd(self.Y, -60, "Next", 36),
+            rd(self.Z, -65, "Other", 40),
+        )
+
+    def value(self, kind, level=-70):
+        return hm.point_value(hm.LayerSpec(kind, level_dbm=level), self.point())
+
+    def test_several_ssids_on_one_radio_count_as_one_ap_in_all_three_layers(self):
+        self.assertEqual(self.value(hm.SECOND), -60)  # the neighbour, not X's second SSID
+        self.assertEqual(self.value(hm.AP_COUNT), 3)  # X, Y, Z: not five BSSIDs
+        self.assertEqual(self.value(hm.OVERLAP), 1)  # only Y shares X's channel
+
+    def test_the_grouping_is_one_function_and_an_override_wins(self):
+        self.assertEqual(hm.ap_key(rd(self.X[0], -50)), hm.ap_key(rd(self.X[2], -50)))
+        self.assertNotEqual(hm.ap_key(rd(self.X[0], -50)), hm.ap_key(rd(self.Y, -50)))
+        names = {self.Y: "lobby", self.X[0]: "lobby", self.X[1]: "lobby", self.X[2]: "lobby"}
+        with mock.patch.dict(hm.AP_NAME_OVERRIDES, names):
+            self.assertEqual(self.value(hm.AP_COUNT), 2)  # lobby, Z
+            self.assertEqual(self.value(hm.OVERLAP), 0)
+        self.assertEqual(self.value(hm.AP_COUNT), 3)  # restored
+
+    def test_same_prefix_on_another_channel_or_band_is_a_different_ap(self):
+        a = rd(self.X[0], -50, channel=36, band="5 GHz")
+        self.assertNotEqual(hm.ap_key(a), hm.ap_key(rd(self.X[1], -50, channel=40, band="5 GHz")))
+        self.assertNotEqual(hm.ap_key(a), hm.ap_key(rd(self.X[1], -50, channel=36, band="6 GHz")))
+        self.assertNotEqual(hm.ap_key(a), hm.ap_key(rd("02:11:22:33:45:50", -50)))
+
+    def test_the_bssid_and_ssid_layers_still_see_single_bssids(self):
+        p = self.point()
+        self.assertEqual(hm.point_value(hm.LayerSpec(hm.AP, self.X[2]), p), -51)
+        self.assertEqual(hm.point_value(hm.LayerSpec(hm.NETWORK, "Guest"), p), -50)
+
+    def test_one_bssid_heard_twice_counts_once_at_its_strongest(self):
+        p = pt(1, 1, rd(A, -70), rd(A, -48), rd(B, -60))
+        self.assertEqual(hm.point_value(hm.LayerSpec(hm.STRONGEST), p), -48)
+        self.assertEqual(hm.point_value(hm.LayerSpec(hm.SECOND), p), -60)
+        self.assertEqual(hm.point_value(hm.LayerSpec(hm.AP, A), p), -48)
+        self.assertEqual(hm.point_value(hm.LayerSpec(hm.AP_COUNT, level_dbm=-100), p), 2)
+
+
+class BudgetTests(unittest.TestCase):
+    def test_a_huge_dense_survey_stays_within_a_time_budget_and_keeps_its_shape(self):
+        rng = random.Random(5)
+        points = [
+            pt(
+                rng.uniform(0, 29),
+                rng.uniform(0, 19),
+                *[
+                    rd(f"02:00:00:00:{i:02x}:01", rng.randint(-90, -40), channel=36)
+                    for i in range(30)
+                ],
+            )
+            for _ in range(5000)
+        ]
+        for kind in (hm.STRONGEST, hm.OVERLAP, hm.AP_COUNT):
+            t0 = time.perf_counter()
+            g = hm.compute_grid(1200, 800, PX_PER_M, points, hm.LayerSpec(kind), 8.0)
+            took = time.perf_counter() - t0
+            self.assertLess(took, 2.5, f"{kind}: {took:.2f} s")
+            self.assertTrue(all(v is not None for v in g.values))  # dense: everything painted
+
+    def test_thinning_only_merges_points_in_the_same_small_square(self):
+        merged = hm.thin([(1.0, 1.0, -40.0), (2.0, 2.0, -60.0), (50.0, 50.0, -80.0)], 10.0)
+        self.assertEqual(sorted(merged), [(1.5, 1.5, -50.0), (50.0, 50.0, -80.0)])
+
+    def test_a_normal_survey_is_not_thinned(self):
+        points = [pt(i, 1, rd(A, -50 - i)) for i in range(20)]
+        g = hm.compute_grid(1000, 100, PX_PER_M, points, hm.LayerSpec(hm.STRONGEST), 8.0)
+        self.assertAlmostEqual(g.value_at(5 * PX_PER_M, 1 * PX_PER_M), -55.0, delta=1.5)
+
+
 class LayerTests(unittest.TestCase):
     def setUp(self):
         self.p = pt(
@@ -123,7 +314,7 @@ class LayerTests(unittest.TestCase):
             rd(A, -50, "Corp", 36),
             rd(B, -62, "Corp", 36),
             rd(C, -75, "Guest", 36),
-            rd("02:00:00:00:00:0d", -58, "Other", 6, "2.4 GHz"),
+            rd("02:00:00:00:0d:01", -58, "Other", 6, "2.4 GHz"),
         )
 
     def value(self, kind, key="", level=-67):
@@ -166,7 +357,7 @@ class LayerTests(unittest.TestCase):
         self.assertFalse(hm.failing(hm.LayerSpec(hm.AP_COUNT), 0.0))
 
     def test_choices_list_networks_and_aps_seen(self):
-        points = [self.p, pt(2, 2, rd(A, -60, "Corp", 36), rd("02:00:00:00:00:0e", -70, "Zed", 1))]
+        points = [self.p, pt(2, 2, rd(A, -60, "Corp", 36), rd("02:00:00:00:0e:01", -70, "Zed", 1))]
         self.assertEqual(hm.networks(points), ["Corp", "Guest", "Other", "Zed"])
         bssids = [b for b, _s, _c in hm.access_points(points)]
         self.assertEqual(len(bssids), len(set(bssids)))

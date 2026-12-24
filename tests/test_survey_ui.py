@@ -13,7 +13,7 @@ from PySide6.QtWidgets import QApplication
 
 from qt_env import ensure_app
 from wifi_analyzer import heatmap as hm
-from wifi_analyzer import survey_file, ui
+from wifi_analyzer import survey_file, theme, ui
 from wifi_analyzer import survey_model as sm
 from wifi_analyzer import synthetic as syn
 from wifi_analyzer.parse import ScanResult
@@ -36,6 +36,8 @@ class FakePrompts(Prompts):
         self.png_path = None
         self.csv_path = None
         self.distance_answer = (10.0, "m")
+        self.overwrite_answer = False
+        self.overwrite_asked = []
 
     def open_plan(self, parent):
         raise AssertionError("not expected")
@@ -54,6 +56,10 @@ class FakePrompts(Prompts):
 
     def distance(self, parent):
         return self.distance_answer
+
+    def confirm_overwrite(self, parent, path):
+        self.overwrite_asked.append(Path(path).name)
+        return self.overwrite_answer
 
     def ask_unsaved(self, parent, action):
         self.unsaved_asked.append(action)
@@ -208,6 +214,26 @@ class MeasureTests(TabCase):
         time.sleep(0.2)
         tab.poll()
         self.assertEqual(tab.survey.points, [])
+
+
+class ConcurrencyTests(TabCase):
+    def test_no_new_scan_while_a_timed_out_worker_is_still_scanning(self):
+        tab = self.make()
+        self.scanner.release.clear()
+        tab.start_measurement(10.0, 10.0)
+        tab._pending["t0"] -= 1000
+        tab.poll()  # times out: the measurement is dropped but its worker still runs
+        self.assertFalse(tab.is_measuring())
+        self.assertFalse(tab.start_measurement(20.0, 20.0))
+        self.assertIn("previous scan", tab.message.text())
+        self.assertEqual(len(self.scanner.calls), 1)
+        self.scanner.release.set()
+        tab._thread.join(5)
+        tab.poll()
+        self.assertTrue(tab.start_measurement(20.0, 20.0))
+        wait_idle(tab)
+        self.assertEqual(len(self.scanner.calls), 2)
+        self.assertEqual(len(tab.survey.points), 1)  # only the second one was recorded
 
 
 class PointTests(TabCase):
@@ -380,7 +406,112 @@ class LayerTests(TabCase):
         self.assertIsNone(tab.view._heat[1])  # no failing mask for counts
 
 
+class HintTests(TabCase):
+    def test_hint_shows_the_current_radius_and_level_not_a_fixed_one(self):
+        tab = self.make(survey=syn.demo_survey())  # radius 5 m
+        self.assertIn("5.0 m", tab.message.text())
+        tab.radius_spin.setValue(12.0)
+        tab._show_default_hint()
+        self.assertIn("12.0 m", tab.message.text())
+        tab.apply_scale((0, 0), (100, 0), 10.0, "ft")
+        tab._show_default_hint()
+        self.assertIn("ft", tab.message.text())
+
+    def test_ap_assumption_is_stated_for_the_layers_that_group_bssids(self):
+        tab = self.make(survey=syn.demo_survey())
+        for kind, shown in (
+            (hm.STRONGEST, False),
+            (hm.NETWORK, False),
+            (hm.AP, False),
+            (hm.SECOND, True),
+            (hm.AP_COUNT, True),
+            (hm.OVERLAP, True),
+        ):
+            tab.set_layer(kind)
+            self.assertEqual(tab.ap_hint.isVisibleTo(tab), shown, kind)
+        self.assertIn("Assumption", tab.ap_hint.text())
+        self.assertIn("Adjacent-channel", tab.ap_hint.text())
+
+
+class PaintTests(TabCase):
+    def test_nothing_is_painted_beyond_the_radius(self):
+        survey = sm.blank_survey()
+        survey.radius_m = 2.0  # 80 px at 40 px/m
+        survey.points.append(
+            sm.Point(
+                800.0, 500.0, 1.0, (sm.Reading("02:00:00:00:0a:01", "Corp", -50, 36, "5 GHz"),)
+            )
+        )
+        tab = self.make(survey=survey)
+        tab.view.set_spec(hm.LayerSpec(hm.STRONGEST))
+        img = tab.view.render_export()
+        painted_inside = 0
+        for y in range(0, survey.plan.height, 2):
+            for x in range(0, survey.plan.width, 2):
+                d = ((x - 800) ** 2 + (y - 500) ** 2) ** 0.5
+                px = img.pixelColor(x, y)
+                blueish = px.blue() - px.red()  # paper and grey grid lines are 0; heat is > 40
+                if 82 < d < 150:
+                    self.assertLess(blueish, 20, (x, y, d))
+                elif d < 60 and blueish > 40:
+                    painted_inside += 1
+        self.assertGreater(painted_inside, 500)
+
+    def test_legend_swatches_match_the_map_colours(self):
+        tab = self.make(survey=syn.demo_survey())
+        img = tab.legend.grab().toImage()
+        row = 6 + tab.legend.fontMetrics().height() + 6
+        for band in range(hm.N_BANDS):
+            want = hm.band_rgb(band, False)
+            colours = {
+                (c.red(), c.green(), c.blue())
+                for x in range(8 + band * 88 + 2, 8 + band * 88 + 80)
+                for y in range(row + 2, row + 12)
+                for c in [img.pixelColor(x, y)]
+            }
+            # hatched bands keep unhatched pixels; Qt rounds blends by up to 1 per channel
+            near = any(all(abs(a - b) <= 2 for a, b in zip(c, want, strict=True)) for c in colours)
+            self.assertTrue(near, (band, want))
+
+
+class ThemeTests(unittest.TestCase):
+    def test_disabled_controls_look_disabled_in_both_palettes(self):
+        from PySide6.QtGui import QPalette
+
+        for pal in (theme.light_palette(), theme.dark_palette()):
+            for role in (QPalette.ColorRole.ButtonText, QPalette.ColorRole.WindowText):
+                on = pal.color(QPalette.ColorGroup.Active, role)
+                off = pal.color(QPalette.ColorGroup.Disabled, role)
+                bg = pal.color(QPalette.ColorGroup.Active, QPalette.ColorRole.Window)
+                self.assertNotEqual(on.name(), off.name())
+                self.assertLess(
+                    abs(off.lightness() - bg.lightness()), abs(on.lightness() - bg.lightness())
+                )
+                self.assertGreater(abs(off.lightness() - bg.lightness()), 60)  # still legible
+
+
 class FileTests(TabCase):
+    def test_saving_a_name_without_extension_asks_before_replacing_a_file(self):
+        with tempfile.TemporaryDirectory(prefix="wf-survey-15-") as d:
+            existing = Path(d) / "site.wfsurvey"
+            existing.write_text("precious", encoding="utf-8")
+            tab = self.make()
+            tab.survey.add_point(sm.Point(5, 5, 1.0, ()))
+            self.prompts.survey_path = str(Path(d) / "site")
+            self.assertFalse(tab.save())  # No
+            self.assertEqual(existing.read_text(encoding="utf-8"), "precious")
+            self.assertEqual(self.prompts.overwrite_asked, ["site.wfsurvey"])
+            self.assertTrue(tab.survey.dirty)
+            self.prompts.overwrite_answer = True
+            self.assertTrue(tab.save())  # Yes
+            self.assertIn("wfsurvey", existing.read_text(encoding="utf-8"))
+            # a name typed with the extension was already checked by the file dialog: no 2nd ask
+            self.prompts.overwrite_asked.clear()
+            tab.path = None
+            self.prompts.survey_path = str(existing)
+            self.assertTrue(tab.save())
+            self.assertEqual(self.prompts.overwrite_asked, [])
+
     def test_unsaved_prompt_on_open_and_close(self):
         with tempfile.TemporaryDirectory(prefix="wf-survey-15-") as d:
             other = Path(d) / "other.wfsurvey"

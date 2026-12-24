@@ -47,6 +47,12 @@ MAX_IMAGE_SOURCE_PIXELS = 64_000_000
 MAX_LOAD_SIDE = 4096  # larger plans are shrunk to this on load
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".bmp")
 
+AP_ASSUMPTION = (
+    "Assumption: BSSIDs on the same band and channel that differ only in the last hex digit "
+    "are counted as one AP (one radio, several SSIDs). Adjacent-channel and channel-width "
+    "overlap are not counted."
+)
+
 ScanFn = Callable[[float, float, float], ScanResult]  # (request_epoch, x_m, y_m)
 
 
@@ -191,6 +197,20 @@ class Prompts:
             return "discard"
         return "cancel"
 
+    def confirm_overwrite(self, parent: QWidget, path: Path) -> bool:
+        """Ask before replacing an existing file (the file dialog could not: it was shown the
+        name without the .wfsurvey ending that this program adds)."""
+        box = QMessageBox(
+            QMessageBox.Icon.Warning,
+            "Replace file?",
+            f"{path.name} already exists. Replace it?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            parent,
+        )
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        return box.exec() == QMessageBox.StandardButton.Yes
+
     def error(self, parent: QWidget, title: str, text: str) -> None:
         box = QMessageBox(
             QMessageBox.Icon.Critical, title, text, QMessageBox.StandardButton.Ok, parent
@@ -225,6 +245,7 @@ class SurveyTab(QWidget):
         self._stop = threading.Event()
         self._token = 0
         self._pending: dict | None = None
+        self._thread: threading.Thread | None = None  # the last scan worker, maybe still running
         self._scale_points: list[tuple[float, float]] = []
         self._build()
         self._timer = QTimer(self)
@@ -295,6 +316,9 @@ class SurveyTab(QWidget):
         self.btn_png = self._button(row, "Export PNG...", self.on_export_png)
         self.btn_csv = self._button(row, "Export CSV...", self.on_export_csv)
         col.addLayout(row)
+        self.ap_hint = _label(AP_ASSUMPTION, muted=True)
+        self.ap_hint.setWordWrap(True)
+        col.addWidget(self.ap_hint)
 
         self.view = SurveyView(self.survey)
         self.view.plan_clicked.connect(self.on_plan_click)
@@ -376,6 +400,7 @@ class SurveyTab(QWidget):
             if i >= 0:
                 self.key_box.setCurrentIndex(i)
         self.key_box.setVisible(kind in (hm.NETWORK, hm.AP))
+        self.ap_hint.setVisible(kind in (hm.SECOND, hm.AP_COUNT, hm.OVERLAP))
         self.key_box.blockSignals(False)
 
     def current_spec(self) -> hm.LayerSpec:
@@ -404,10 +429,12 @@ class SurveyTab(QWidget):
     def _on_level_changed(self, value: int) -> None:
         self.survey.set_level(value)
         self._apply_spec()
+        self._show_default_hint()
 
     def _on_radius_changed(self, value: float) -> None:
         self.survey.set_radius(round(value * self._unit_factor(), 4))
         self._apply_spec()
+        self._show_default_hint()
 
     def _update_buttons(self) -> None:
         busy = self.is_measuring()
@@ -421,11 +448,13 @@ class SurveyTab(QWidget):
         self.btn_location.setVisible(location_button)
 
     def _show_default_hint(self) -> None:
+        s = self.survey
         self.say(
             "Click the plan where you stand to measure. The default pass level "
             f"({sm.DEFAULT_LEVEL_DBM} dBm) and radius ({sm.DEFAULT_RADIUS_M:g} m) are this "
-            "project's choices; change them to suit your site."
-            if self.survey.scale.px_per_m
+            f"project's choices; this survey uses {s.level_dbm} dBm and "
+            f"{s.scale.format_length(s.radius_m)}. Change them to suit your site."
+            if s.scale.px_per_m
             else "Set the scale first: choose Set scale, click two points, type the distance."
         )
 
@@ -462,6 +491,10 @@ class SurveyTab(QWidget):
         if not ppm:
             self.say("Set the scale first: choose Set scale, click two points, type the distance.")
             return False
+        if self._thread is not None and self._thread.is_alive():
+            # a measurement that timed out may still be scanning: never run two at once
+            self.say("The previous scan has not finished yet. Wait a moment and click again.")
+            return False
         epoch = self._clock()  # the scan is requested after this moment
         self._token += 1
         token = self._token
@@ -471,9 +504,10 @@ class SurveyTab(QWidget):
         self.progress.show()
         self.say("Measuring. Stand still until this finishes.")
         self._update_buttons()
-        threading.Thread(
+        self._thread = threading.Thread(
             target=self._work, args=(token, epoch, x / ppm, y / ppm), daemon=True
-        ).start()
+        )
+        self._thread.start()
         self._timer.start()
         return True
 
@@ -702,6 +736,9 @@ class SurveyTab(QWidget):
             target = Path(chosen)
             if target.suffix.lower() != survey_file.EXTENSION:
                 target = target.with_name(target.name + survey_file.EXTENSION)
+                # the dialog only checked the name as typed, not this one
+                if target.exists() and not self.prompts.confirm_overwrite(self, target):
+                    return False
         try:
             survey_file.save_survey(target, self.survey)
         except survey_file.SurveyFileError as exc:

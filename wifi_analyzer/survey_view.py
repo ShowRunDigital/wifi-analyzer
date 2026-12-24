@@ -1,12 +1,15 @@
 """The floor-plan canvas, heatmap painting and legend. Qt only; the maths is in heatmap.py.
 
 The map is always painted on 'paper': a floor-plan image is drawn as it is (plans are light),
-and a blank grid follows the window's light or dark scheme. The heat colour scale is the
-dataviz reference's single-hue blue sequential ramp (steps 100 to 700): light means weak in a
-light scheme, and the ramp is reversed on dark paper so weak always recedes into the paper
-and strong stands out. Colour is never the only cue: areas below the pass level carry a
-diagonal hatch, unpainted areas stay paper-coloured with a dashed key, and each measured point
-is a ring whose fill repeats its own value (hollow when the layer is not heard there).
+and a blank grid follows the window's light or dark scheme. The heat colours are four bands of
+the dataviz reference's single-hue blue ramp (see heatmap.BAND_HEX_*), split at the pass level
+so there is a visible step there; the ramp is reversed on dark paper so weak is the darker
+band and strong the lighter one. The legend swatches use the same compositing as the map
+(ramp colour at HEAT_ALPHA over the paper). Colour is never the only cue: areas below the
+pass level carry a diagonal hatch, unpainted areas stay paper-coloured with a dashed key, and
+each measured point is a ring whose fill repeats its own band (hollow when the layer is not
+heard there). Nothing is painted farther than the radius from a point: the picture is clipped
+to the circles around the points.
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ from PySide6.QtGui import (
     QKeyEvent,
     QMouseEvent,
     QPainter,
+    QPainterPath,
     QPalette,
     QPen,
     QWheelEvent,
@@ -32,42 +36,35 @@ from . import heatmap as hm
 from . import survey_model as sm
 from .viewport import Viewport
 
-# Blue sequential ramp, steps 100, 200 ... 700 (dataviz reference palette).
-_BLUE_STEPS = ("#cce3fd", "#9dc8f7", "#6aabf1", "#338ced", "#2370cd", "#1757ac", "#0e3d7e")
-HEAT_ALPHA = 0.78
 HIT_RADIUS_PX = 9.0
 CLICK_SLOP_PX = 5.0
 _INK_LIGHT, _INK_DARK = QColor("#191919"), QColor("#efefef")
-_PAPER_LIGHT, _PAPER_DARK = QColor("#ffffff"), QColor("#191919")
+_PAPER_LIGHT, _PAPER_DARK = QColor(hm.PAPER_LIGHT), QColor(hm.PAPER_DARK)
 
 
-def ramp_color(t: float, dark_paper: bool) -> QColor:
-    """Colour for a position t in 0..1 along the scale (0 weak, 1 strong)."""
-    steps = _BLUE_STEPS[::-1] if dark_paper else _BLUE_STEPS
-    t = min(max(t, 0.0), 1.0) * (len(steps) - 1)
-    i = min(int(t), len(steps) - 2)
-    a, b, f = QColor(steps[i]), QColor(steps[i + 1]), t - i
-    return QColor(
-        round(a.red() + (b.red() - a.red()) * f),
-        round(a.green() + (b.green() - a.green()) * f),
-        round(a.blue() + (b.blue() - a.blue()) * f),
-    )
+def band_fill(band: int, dark_paper: bool) -> QColor:
+    """The ramp colour of a band (drawn at HEAT_ALPHA over the paper)."""
+    return QColor((hm.BAND_HEX_DARK if dark_paper else hm.BAND_HEX_LIGHT)[band])
+
+
+def band_shown(band: int, dark_paper: bool) -> QColor:
+    """The opaque colour a band looks like on paper (for markers and legend text contrast)."""
+    return QColor(*hm.band_rgb(band, dark_paper))
 
 
 def _fade(nearest: float, radius: float) -> float:
-    """1 near a measured point, falling to 0.15 at the radius (the edge of what is painted)."""
+    """1 near a measured point, falling to MIN_FADE at the radius (the edge of what is painted)."""
     start = radius * (1 - hm.FADE_FRACTION)
     if nearest <= start:
         return 1.0
-    return max(0.15, (radius - nearest) / (radius - start))
+    return max(hm.MIN_FADE, (radius - nearest) / (radius - start))
 
 
 def heat_images(
     grid: hm.HeatGrid, spec: hm.LayerSpec, dark_paper: bool
 ) -> tuple[QImage, QImage | None]:
     """(colour image, failing-area mask or None), one pixel per grid cell."""
-    lo, hi, _unit = hm.legend(spec)
-    lut = [ramp_color(i / 255, dark_paper) for i in range(256)]
+    fills = [band_fill(i, dark_paper) for i in range(hm.N_BANDS)]
     n = grid.cols * grid.rows
     color = bytearray(4 * n)
     mask = bytearray(4 * n)
@@ -76,29 +73,22 @@ def heat_images(
         if v is None:
             continue
         a = _fade(grid.nearest_px[i] or 0.0, grid.radius_px)
-        c = lut[round(min(max((v - lo) / (hi - lo), 0.0), 1.0) * 255)]
-        alpha = round(255 * HEAT_ALPHA * a)
+        band = hm.band_index(spec, v)
+        c = fills[band]
+        alpha = round(255 * hm.HEAT_ALPHA * a)
         k = 4 * i
         color[k : k + 4] = bytes(
             (c.blue() * alpha // 255, c.green() * alpha // 255, c.red() * alpha // 255, alpha)
         )
-        if hm.failing(spec, v):
+        if hm.band_failing(spec, band):
             any_fail = True
             m = round(255 * a)
             mask[k : k + 4] = bytes((m, m, m, m))
-    img = QImage(
-        bytes(color), grid.cols, grid.rows, 4 * grid.cols, QImage.Format.Format_ARGB32_Premultiplied
-    )
+    fmt = QImage.Format.Format_ARGB32_Premultiplied
+    img = QImage(bytes(color), grid.cols, grid.rows, 4 * grid.cols, fmt)
     fail = None
     if any_fail:
-        fail = QImage(
-            bytes(mask),
-            grid.cols,
-            grid.rows,
-            4 * grid.cols,
-            QImage.Format.Format_ARGB32_Premultiplied,
-        )
-        fail = fail.copy()
+        fail = QImage(bytes(mask), grid.cols, grid.rows, 4 * grid.cols, fmt).copy()
     return img.copy(), fail
 
 
@@ -117,6 +107,23 @@ def _hatch_tile(ink: QColor) -> QImage:
     return tile
 
 
+def coverage_path(survey: sm.Survey, view_rect: QRectF) -> QPainterPath:
+    """The union of the circles (radius = the survey's radius) around the points that matter
+    for view_rect, in plan pixels. Painting is clipped to it, so no colour can extend past the
+    radius, whatever the cell size."""
+    path = QPainterPath()
+    path.setFillRule(Qt.FillRule.WindingFill)  # overlapping circles must add up, not cancel
+    ppm = survey.scale.px_per_m
+    if not ppm:
+        return path
+    r = survey.radius_m * ppm
+    wide = view_rect.adjusted(-r, -r, r, r)
+    for pt in survey.points:
+        if wide.contains(pt.x, pt.y):
+            path.addEllipse(QPointF(pt.x, pt.y), r, r)
+    return path
+
+
 class SceneStyle:
     """Colours for one painting of the map."""
 
@@ -124,6 +131,7 @@ class SceneStyle:
         self.dark_paper = dark_paper
         self.paper = _PAPER_DARK if dark_paper else _PAPER_LIGHT
         self.ink = _INK_DARK if dark_paper else _INK_LIGHT
+        self.paper_ink = self.ink  # ink that is drawn on the paper (hatch); ink may become text
         self.grid = QColor(self.ink)
         self.grid.setAlpha(34)
         self.surface = surface
@@ -140,6 +148,12 @@ def nice_length(max_metres: float) -> float:
         if m * mag <= max_metres:
             return m * mag
     return mag
+
+
+def _rect_path(rect: QRectF) -> QPainterPath:
+    path = QPainterPath()
+    path.addRect(rect)
+    return path
 
 
 def paint_scene(
@@ -183,8 +197,12 @@ def paint_scene(
     p.setPen(QPen(style.muted, 0))
     p.setBrush(Qt.BrushStyle.NoBrush)
     p.drawRect(plan)
+    coverage = QPainterPath()
     if heat is not None and grid is not None:
-        p.setClipRect(plan)
+        top_left, bottom_right = vp.to_plan(0, 0), vp.to_plan(size.width(), size.height())
+        coverage = coverage_path(survey, QRectF(QPointF(*top_left), QPointF(*bottom_right)))
+        # clip to the plan and to the circles around the points: nothing past the radius
+        p.setClipPath(coverage.intersected(_rect_path(plan)))
         extent = QRectF(0, 0, grid.cols * grid.cell_px, grid.rows * grid.cell_px)
         p.drawImage(extent, heat[0])
         p.setClipping(False)
@@ -199,24 +217,25 @@ def paint_scene(
         mp.translate(vp.ox, vp.oy)
         mp.scale(vp.zoom, vp.zoom)
         mp.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        mp.setClipRect(plan)
+        mp.setClipPath(coverage.intersected(_rect_path(plan)))
         mp.drawImage(QRectF(0, 0, grid.cols * grid.cell_px, grid.rows * grid.cell_px), heat[1])
         mp.end()
         layer = QImage(size, QImage.Format.Format_ARGB32_Premultiplied)
         layer.fill(Qt.GlobalColor.transparent)
         lp = QPainter(layer)
-        lp.fillRect(layer.rect(), QBrush(_hatch_tile(style.ink)))
+        lp.fillRect(layer.rect(), QBrush(_hatch_tile(style.paper_ink)))
         lp.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
         lp.drawImage(0, 0, mask)
         lp.end()
         p.drawImage(0, 0, layer)
 
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    lo, hi, _unit = hm.legend(spec)
     for i, pt in enumerate(survey.points):
         sx, sy = vp.to_screen(pt.x, pt.y)
         hollow = hm.LAYERS[spec.kind].signal and values[i] <= sm.NOT_HEARD_DBM
-        fill = style.paper if hollow else ramp_color((values[i] - lo) / (hi - lo), style.dark_paper)
+        fill = (
+            style.paper if hollow else band_shown(hm.band_index(spec, values[i]), style.dark_paper)
+        )
         if i == selected:
             p.setPen(QPen(style.accent, 3))
             p.setBrush(Qt.BrushStyle.NoBrush)
@@ -274,7 +293,7 @@ def paint_legend(
 ) -> None:
     """Colour scale with units, the hatch key and the not-painted key."""
     info = hm.LAYERS[spec.kind]
-    lo, hi, unit = hm.legend(spec)
+    unit = hm.legend(spec)[2]
     fm = QFontMetrics(p.font())
     x0, y0 = rect.left() + 8, rect.top() + 6
     p.setPen(style.ink)
@@ -287,39 +306,31 @@ def paint_legend(
         title += f", level {spec.level_dbm} dBm"
     p.drawText(QPointF(x0, y0 + fm.ascent()), title)
 
-    bar = QRectF(x0, y0 + fm.height() + 6, min(330.0, rect.width() * 0.42), 12)
-    steps = 56
-    for i in range(steps):
-        part = QRectF(
-            bar.left() + bar.width() * i / steps, bar.top(), bar.width() / steps + 1, bar.height()
-        )
-        p.fillRect(part, ramp_color(i / (steps - 1), style.dark_paper))
-    p.setPen(QPen(style.muted, 1))
-    p.setBrush(Qt.BrushStyle.NoBrush)
-    p.drawRect(bar)
-    ticks = 3 if info.signal else int(hi - lo)
-    for i in range(ticks + 1):
-        tx = bar.left() + bar.width() * i / ticks
-        p.drawLine(QPointF(tx, bar.bottom()), QPointF(tx, bar.bottom() + 3))
-        value = lo + (hi - lo) * i / ticks
-        text = f"{value:.0f}"
-        if info.signal and i == 0:
-            text = f"{value:.0f} or weaker"
-        elif not info.signal and i == ticks:
-            text = f"{value:.0f}+"
-        w = fm.horizontalAdvance(text)
-        left = min(max(tx - w / 2, bar.left() - 4 if i else bar.left()), rect.right() - w - 4)
-        p.setPen(style.ink)
-        p.drawText(QPointF(left, bar.bottom() + 4 + fm.ascent()), text)
+    # One swatch per band, composited exactly like the map: paper, then the ramp colour at
+    # HEAT_ALPHA, then the hatch for the bands below the pass level.
+    sw_w, sw_h = 88.0, 14.0
+    top = y0 + fm.height() + 6
+    for i, label in enumerate(hm.band_labels(spec)):
+        box = QRectF(x0 + i * sw_w, top, sw_w - 4, sw_h)
+        p.fillRect(box, style.paper)
+        c = band_fill(i, style.dark_paper)
+        c.setAlphaF(hm.HEAT_ALPHA)
+        p.fillRect(box, c)
+        if hm.band_failing(spec, i):
+            p.fillRect(box, QBrush(_hatch_tile(style.paper_ink)))
         p.setPen(QPen(style.muted, 1))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRect(box)
+        p.setPen(style.ink)
+        p.drawText(QPointF(box.left(), box.bottom() + 4 + fm.ascent()), label)
 
-    kx = bar.right() + 32
+    kx = x0 + hm.N_BANDS * sw_w + 24
     ky = y0 + 2
     p.setPen(style.ink)
     if info.signal:
         sw = QRectF(kx, ky, 22, 14)
-        p.fillRect(sw, style.surface)
-        p.fillRect(sw, QBrush(_hatch_tile(style.ink)))
+        p.fillRect(sw, style.paper)
+        p.fillRect(sw, QBrush(_hatch_tile(style.paper_ink)))
         p.setPen(QPen(style.muted, 1))
         p.drawRect(sw)
         p.setPen(style.ink)
@@ -329,8 +340,9 @@ def paint_legend(
         )
     ky += fm.height() + 6
     sw = QRectF(kx, ky, 22, 14)
+    p.fillRect(sw, style.paper)
     p.setPen(QPen(style.muted, 1, Qt.PenStyle.DashLine))
-    p.setBrush(style.surface)
+    p.setBrush(Qt.BrushStyle.NoBrush)
     p.drawRect(sw)
     p.setPen(style.ink)
     radius = survey.scale.format_length(survey.radius_m)
@@ -613,6 +625,6 @@ class LegendWidget(QWidget):
         style = self.view.style_now()
         p.fillRect(self.rect(), style.surface)
         text = self.palette().color(QPalette.ColorRole.Text)
-        style.ink = text
+        style.ink = text  # text colour; the hatch keeps paper_ink
         paint_legend(p, QRectF(self.rect()), self.view.spec, self.view.survey, style)
         p.end()
