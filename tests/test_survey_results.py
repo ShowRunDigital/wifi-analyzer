@@ -125,8 +125,42 @@ class ShowResultsTests(ResultsCase):
         tab.show_results()
         wait_results(tab)
         self.assertEqual(tab.results.overall.text(), "Not fully judged")
-        self.assertEqual(tab.results.checks.item(2, 3).text(), "NOT JUDGED")
+        self.assertEqual(tab.results.checks.item(2, 3).text(), "NOT JUDGED")  # nothing judged
         self.assertIn("Co-channel crowding not judged", tab.results.findings.toPlainText())
+
+    def test_a_check_with_a_gap_never_reads_pass_on_screen(self):
+        s = sm.Survey(sm.Plan(800, 600, None), sm.Scale(40.0, "m"), radius_m=8.0)
+        s.points.append(
+            sm.Point(
+                60.0,
+                200.0,
+                1.7e9,
+                (
+                    sm.Reading("02:00:00:00:01:01", "A", -50, None, "unknown"),
+                    sm.Reading("02:00:00:00:02:01", "B", -55, 149, "5 GHz"),
+                ),
+            )
+        )
+        s.points.append(
+            sm.Point(
+                740.0,
+                200.0,
+                1.7e9,
+                (
+                    sm.Reading("02:00:00:00:01:01", "A", -50, 36, "5 GHz"),
+                    sm.Reading("02:00:00:00:02:01", "B", -55, 149, "5 GHz"),
+                ),
+            )
+        )
+        tab = self.make(s)
+        tab.show_results()
+        wait_results(tab)
+        checks = tab.results.checks
+        self.assertEqual(tab.results.overall.text(), "Not fully judged")
+        self.assertEqual(
+            [checks.item(r, 3).text() for r in range(3)], ["PASS", "PASS", "NOT FULLY JUDGED"]
+        )
+        self.assertIsNone(tab.results.analysis.checks[2].passed)
 
     def test_the_mask_checkbox_says_what_it_covers(self):
         tab = self.make()
@@ -547,6 +581,17 @@ class LayoutTests(ResultsCase):
             self.assertGreaterEqual(w.width(), w.minimumSizeHint().width(), type(w).__name__)
         self.assertGreaterEqual(seen, 8)  # back, profile, edit, 3 buttons, 2 check boxes
         self.assertGreaterEqual(panel.findings.height(), 100)  # the findings have room
+        # every requirement row is fully visible: no scrolling to reach the third one
+        scroll = panel.split.widget(0)
+        last = panel.checks.rowCount() - 1
+        self.assertEqual(last, 2)
+        bottom = panel.checks.mapTo(scroll.viewport(), panel.checks.rect().bottomLeft()).y()
+        self.assertLessEqual(bottom, scroll.viewport().height())
+        self.assertGreaterEqual(
+            panel.checks.height(),
+            panel.checks.horizontalHeader().height()
+            + sum(panel.checks.rowHeight(r) for r in range(last + 1)),
+        )
         self.assertGreater(panel.findings.viewport().height(), 80)
         panel.btn_edit.setChecked(True)  # the four numbers can be shown; they fit too
         settle()

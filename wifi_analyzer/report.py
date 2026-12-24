@@ -465,7 +465,7 @@ def _section_results(d: _Doc, a: an.Analysis) -> None:
                 c.rule,
                 f"{share} of {_area(s, c.measured_m2 or 0)}",
                 c.worst,
-                "NOT JUDGED" if c.passed is None else "PASS" if c.passed else "FAIL",
+                c.verdict,
             ]
         )
     d.table(

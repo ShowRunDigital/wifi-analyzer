@@ -212,13 +212,15 @@ class ResultsPanel(QWidget):
         # the result table above scrolls if it is squeezed, so nothing is cut off.
         split = QSplitter(Qt.Orientation.Vertical)
         split.setChildrenCollapsible(False)
+        split.setHandleWidth(2)
         scroll = QScrollArea()
         scroll.setMinimumHeight(70)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         page = QWidget()
         pl = QVBoxLayout(page)
-        pl.setContentsMargins(GRID, GRID, GRID, GRID)
+        pl.setContentsMargins(0, 0, 0, 0)
+        pl.setSpacing(GRID // 2)
         self.overall = QLabel()
         self.overall.setTextFormat(Qt.TextFormat.PlainText)
         self.overall.setWordWrap(True)
@@ -244,7 +246,7 @@ class ResultsPanel(QWidget):
         self.findings.setReadOnly(True)
         self.findings.setPlaceholderText("Findings appear here when the results are ready.")
         self.findings.setAccessibleName("Findings")
-        self.findings.setMinimumHeight(110)
+        self.findings.setMinimumHeight(100)
         scroll.setWidget(page)
         split.addWidget(scroll)
         split.addWidget(self.findings)
@@ -336,6 +338,15 @@ class ResultsPanel(QWidget):
             self.max_spin.value(),
             self.co_spin.value(),
         )
+
+    def _give_table_room(self) -> None:
+        """Size the splitter so every requirement row is fully visible; the note below the
+        table may scroll, and the findings keep their minimum height."""
+        need = self.overall.height() + self.checks.height() + GRID // 2
+        total = sum(self.split.sizes()) or self.split.height()
+        top = max(need, 70)
+        top = min(top, max(total - self.findings.minimumHeight() - self.split.handleWidth(), 70))
+        self.split.setSizes([top, max(total - top, 1)])
 
     def _clear_views(self) -> None:
         self.overall.setText("")
@@ -494,12 +505,12 @@ class ResultsPanel(QWidget):
                     c.rule,
                     share,
                     c.worst,
-                    "NOT JUDGED" if c.passed is None else "PASS" if c.passed else "FAIL",
+                    c.verdict,
                 )
             ):
                 self.checks.setItem(r, col, QTableWidgetItem(text))
         self.checks.resizeRowsToContents()
-        height = self.checks.horizontalHeader().height() + 4
+        height = self.checks.horizontalHeader().height() + 2
         height += sum(self.checks.rowHeight(r) for r in range(len(a.checks)))
         self.checks.setFixedHeight(height)
         if a.checks:
@@ -512,6 +523,8 @@ class ResultsPanel(QWidget):
         else:
             self.area_note.setText("")
         self.findings.setPlainText(findings_text(a))
+        self._give_table_room()
+        QTimer.singleShot(0, self._give_table_room)  # again once the layout has settled
         self.inventory.setRowCount(len(a.inventory))
         for r, e in enumerate(a.inventory):
             more = f" (+{len(e.bssids) - 1})" if len(e.bssids) > 1 else ""

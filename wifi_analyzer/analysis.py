@@ -68,6 +68,15 @@ class Check:
     failing_points: tuple[int, ...]  # 1-based numbers of measured points that fail themselves
     unjudged_points: tuple[int, ...] = ()  # points this check could not judge (see below)
 
+    @property
+    def verdict(self) -> str:
+        """The words every screen and the report use for this check. A check that could not
+        judge some points is never PASS: `passed` itself is then None (or False if what could
+        be judged fails)."""
+        if self.passed is None:
+            return "NOT FULLY JUDGED" if self.unjudged_points and self.measured_m2 else "NOT JUDGED"
+        return "PASS" if self.passed else "FAIL"
+
 
 @dataclass(frozen=True)
 class Finding:
@@ -527,6 +536,7 @@ def analyse(
                 *checks[:2],
                 replace(
                     c,
+                    passed=False if c.passed is False else None,  # never a pass with a gap
                     worst=f"{c.worst}; not judged at {len(unjudged)} point"
                     f"{'' if len(unjudged) == 1 else 's'} (the strongest AP's channel is unknown)",
                     unjudged_points=unjudged,
@@ -536,7 +546,7 @@ def analyse(
         passed = None
     elif any(c.passed is False for c in checks):
         passed = False
-    elif any(c.passed is None or c.unjudged_points for c in checks):
+    elif any(c.passed is None for c in checks):
         passed = None  # nothing failed, but not everything could be judged: not a pass
         note = (
             "Not fully judged: nothing that could be judged failed, but the co-channel rule "

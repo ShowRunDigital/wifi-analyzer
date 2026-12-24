@@ -276,6 +276,20 @@ class NonStandardChannels(unittest.TestCase):
             a = an.analyse(survey(pt(5, 5, rd(bss(1), -50, channel=ch, band="2.4 GHz")), req=VOICE))
             self.assertFalse([x for x in a.findings if x.kind == an.FINDING_BAND24], ch)
 
+    def test_the_cap_starts_exactly_above_the_limit(self):
+        limit = an.MAX_POINTS_LISTED
+        for n, more in ((limit, None), (limit + 1, 1)):
+            readings = [rd(bss(i), -50 - i, channel=3, band="2.4 GHz") for i in range(n)]
+            a = an.analyse(survey(pt(5, 5, *readings), req=VOICE))
+            f = [x for x in a.findings if x.kind == an.FINDING_BAND24][0]
+            self.assertEqual(len(f.aps), n)
+            self.assertEqual(f.detail.count(" on channel "), limit)
+            for text in (f.detail, f.where):
+                if more is None:
+                    self.assertNotIn(" more (", text, n)
+                else:
+                    self.assertIn(f"and {more} more (see the AP inventory)", text)
+
     def test_other_bands_with_the_same_numbers_are_not_24_ghz(self):
         r = [rd(bss(i), -50, channel=3, band=b) for i, b in ((1, "5 GHz"), (2, "6 GHz"))]
         a = an.analyse(survey(pt(5, 5, *r), req=VOICE))
@@ -289,6 +303,8 @@ class NonStandardChannels(unittest.TestCase):
         f = [x for x in a.findings if x.kind == an.FINDING_BAND24][0]
         self.assertEqual(len(f.aps), len(a.inventory))
         self.assertIn(f"and {len(f.aps) - an.MAX_POINTS_LISTED} more", f.detail)
+        self.assertIn(f"and {len(f.aps) - an.MAX_POINTS_LISTED} more", f.where)
+        self.assertEqual(f.detail.count(" on channel "), an.MAX_POINTS_LISTED)  # no more listed
         weak = an.analyse(survey(*[pt(1 + i, 1, rd(bss(1), -90)) for i in range(30)], req=VOICE))
         where = [x for x in weak.findings if x.kind == an.FINDING_WEAK][0].where
         self.assertIn("and 18 more", where)
@@ -326,6 +342,29 @@ class UnknownChannel(unittest.TestCase):
         self.assertGreater(co.share_pct, -1)
         grid = a.grids["cochannel"]
         self.assertIsNone(grid.value_at(2 * PPM, 5 * PPM))  # nothing painted at the unjudged one
+
+    def test_a_gap_next_to_a_pass_is_never_a_pass(self):
+        # one point fine, one point whose strongest AP's channel is unknown
+        a = an.analyse(survey(self.two_aps_one_unknown(2), good_point(30, 5), req=VOICE))
+        co = a.checks[2]
+        self.assertEqual(co.unjudged_points, (1,))
+        self.assertGreater(co.measured_m2, 0)  # the good point was judged
+        self.assertEqual(co.failing_points, ())  # and nothing judged failed
+        self.assertIsNone(co.passed)  # the check itself carries it, not only the headline
+        self.assertEqual(co.verdict, "NOT FULLY JUDGED")
+        self.assertIsNone(a.passed)
+        self.assertIn("Not fully judged", a.note)
+        self.assertEqual([c.verdict for c in a.checks[:2]], ["PASS", "PASS"])
+
+    def test_the_verdict_words(self):
+        base = an.analyse(survey(good_point(5, 5), req=VOICE)).checks[2]
+        self.assertEqual(base.verdict, "PASS")
+        from dataclasses import replace
+
+        self.assertEqual(replace(base, passed=False).verdict, "FAIL")
+        self.assertEqual(replace(base, passed=None, measured_m2=None).verdict, "NOT JUDGED")
+        gap = replace(base, passed=None, unjudged_points=(1,))
+        self.assertEqual(gap.verdict, "NOT FULLY JUDGED")
 
     def test_a_clean_survey_with_every_channel_known_still_passes(self):
         a = an.analyse(survey(good_point(5, 5), req=VOICE))

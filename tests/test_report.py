@@ -341,6 +341,22 @@ class NothingIsCutOff(ReportCase):
         cell = [c for c in cap if c.startswith("net-00")][0]
         self.assertTrue(cell.endswith("and 14 more (see the inventory CSV)"), cell)
 
+    def test_the_ssid_cap_starts_exactly_above_the_limit(self):
+        limit = report.MAX_SSIDS_PER_CELL
+        for n, more in ((limit, None), (limit + 1, 1)):
+            s = sm.Survey(sm.Plan(800, 600, None), sm.Scale(40.0, "m"), radius_m=8.0)
+            rs = tuple(
+                sm.Reading("02:00:00:00:01:01", f"net-{i:02d}", -50, 36, "5 GHz") for i in range(n)
+            )
+            s.points.append(sm.Point(200.0, 200.0, 1.7e9, rs))
+            _a, _p, _n, cap = self.make(s)
+            cell = [c for c in cap if c.startswith("net-00")][0]
+            self.assertEqual(cell.count("net-"), limit, n)
+            if more is None:
+                self.assertNotIn("more", cell)
+            else:
+                self.assertTrue(cell.endswith("and 1 more (see the inventory CSV)"), cell)
+
     def test_a_partly_judged_survey_says_so_in_the_report(self):
         s = sm.Survey(sm.Plan(800, 600, None), sm.Scale(40.0, "m"), radius_m=8.0)
         s.points.append(
@@ -361,6 +377,40 @@ class NothingIsCutOff(ReportCase):
         self.assertIn("NOT JUDGED", cap)
         self.assertIn("not judged at 1 point", text)
         self.assertIn("Co-channel crowding not judged", text)
+
+    def test_a_check_with_a_gap_never_reads_pass_in_the_report(self):
+        s = sm.Survey(sm.Plan(800, 600, None), sm.Scale(40.0, "m"), radius_m=8.0)
+        s.points.append(
+            sm.Point(
+                60.0,
+                200.0,
+                1.7e9,
+                (
+                    sm.Reading("02:00:00:00:01:01", "A", -50, None, "unknown"),
+                    sm.Reading("02:00:00:00:02:01", "B", -55, 149, "5 GHz"),
+                ),
+            )
+        )
+        s.points.append(
+            sm.Point(
+                740.0,
+                200.0,
+                1.7e9,
+                (
+                    sm.Reading("02:00:00:00:01:01", "A", -50, 36, "5 GHz"),
+                    sm.Reading("02:00:00:00:02:01", "B", -55, 149, "5 GHz"),
+                ),
+            )
+        )
+        a, _p, _n, cap = self.make(s)
+        co = a.checks[2]
+        self.assertIsNone(co.passed)
+        self.assertEqual(co.verdict, "NOT FULLY JUDGED")
+        self.assertIsNone(a.passed)
+        self.assertGreater(co.measured_m2, 0)
+        self.assertIn("NOT FULLY JUDGED", cap)  # the table cell, drawn on its own
+        self.assertEqual(cap.count("PASS"), 2)  # the other two requirements, nothing more
+        self.assertFalse(any(t.startswith("PASS:") for t in cap))  # not the headline either
 
 
 class WriteSafetyTests(ReportCase):
