@@ -160,7 +160,12 @@ class HostileFileTests(unittest.TestCase):
     def test_bad_fields(self):
         cases = {
             "rssi string": lambda d: d["points"][0]["readings"][0].update(rssi_dbm="-50"),
-            "rssi bool": lambda d: d["points"][0]["readings"][0].update(rssi_dbm=True),
+            "rssi bool": lambda d: d["points"][0]["readings"][0].update(
+                rssi_dbm=False
+            ),  # 0 is in range
+            "channel bool": lambda d: d["points"][0]["readings"][0].update(
+                channel=True
+            ),  # 1 is too
             "rssi float": lambda d: d["points"][0]["readings"][0].update(rssi_dbm=-50.5),
             "rssi range": lambda d: d["points"][0]["readings"][0].update(rssi_dbm=40),
             "x infinite": lambda d: d["points"][0].update(x=1e999),
