@@ -61,7 +61,8 @@ PRIVACY_NOTE = (
     "when you create the report."
 )
 MASK_NOTE = (
-    "Network names (SSIDs), addresses (BSSIDs) and AP names are masked in this report. "
+    "Network names (SSIDs), addresses (BSSIDs) and AP names (virtual APs included) are masked in "
+    "this report. "
     "Not masked: any text inside the floor-plan picture, the times of the points and the "
     "size of the plan."
 )

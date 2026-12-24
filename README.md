@@ -253,7 +253,7 @@ Licences: PySide6 and Qt are used under the GPL-3.0, like this project. See
   second AP, co-channel overlap, with point numbers), the inventory and a limits section.
   All text from outside is drawn as plain text, never as markup. **Reports hold real network
   names and addresses**: an option masks SSIDs (as `SSID n`), BSSIDs and AP names (as
-  `AP name n`) everywhere in the report (off by default). **Masking does not cover** any text
+  `AP name n`; virtual AP names become `masked (n)`) everywhere in the report (off by default). **Masking does not cover** any text
   inside the floor-plan picture, the times of the points or the size of the plan. The report is
   written from the result you see and only if that result matches the survey as it is now.
 - The survey file is schema 4 (0.5.0 added `ap_positions`; 0.6.0 adds the planning fields
@@ -341,7 +341,7 @@ coverage (planning)" section only when the survey has a scale and at least one v
 - **Tools.** Draw wall (click both ends; Escape cancels), Select (click a wall or a virtual AP;
   drag an AP to move it, or type its position), Add AP, Delete (key or button) and Undo
   (Ctrl+Z; planning edits and point edits have separate undo lists, and planning mode undoes
-  planning edits). At most 400 walls and 32 virtual APs; adding more is refused with a message.
+  planning edits; it remembers the last 500 planning edits). At most 400 walls and 32 virtual APs; adding more is refused with a message.
 - **Compared with a measured walk.** Match a virtual AP to a measured radio (the list holds the
   radios of the AP inventory, grouped by the same assumption as everywhere else, so two radios
   that assumption cannot tell apart are one). Each point that heard the radio then shows the

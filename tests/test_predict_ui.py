@@ -374,6 +374,37 @@ class PredictionTests(PlanCase):
         self.assertEqual(len(pl.state.prediction.token.aps), 2)
         self.assertEqual(pl.result.token, pl.token_now())
 
+    def _good_result(self, tab):
+        tab.planner.add_ap(200.0, 300.0)
+        wait_prediction(tab)
+        good = tab.planner.result
+        self.assertIsNotNone(good)
+        tab.planner.runner.cancel()
+        tab.planner.schedule()  # drop it: it is offered again below
+        tab.planner._debounce.stop()
+        return good
+
+    def test_a_latest_run_whose_inputs_differ_from_the_open_ones_is_dropped(self):
+        tab = self.make(plain_survey())
+        pl = tab.planner
+        good = self._good_result(tab)
+        tab.survey.walls.append(custom_wall(100, 100, 300, 100))  # changed without a signal
+        pl.runner._results.put((pl.runner.generation, good, ""))
+        pl.poll()
+        self.assertIsNone(pl.state.prediction)
+        self.assertIsNone(pl.result)
+
+    def test_an_older_run_is_dropped_even_if_its_inputs_still_match(self):
+        tab = self.make(plain_survey())
+        pl = tab.planner
+        good = self._good_result(tab)
+        pl.runner._results.put((pl.runner.generation - 1, good, ""))
+        pl.poll()
+        self.assertIsNone(pl.state.prediction)
+        pl.runner._results.put((pl.runner.generation, good, ""))  # the control: the latest is shown
+        pl.poll()
+        self.assertIs(pl.state.prediction, good.prediction)
+
     def test_the_hover_says_prediction(self):
         tab = self.make(plain_survey())
         tab.planner.add_ap(200.0, 300.0)
