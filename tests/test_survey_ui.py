@@ -914,7 +914,10 @@ class ExportRaceTests(TabCase):
     def test_opening_another_survey_during_the_wait_does_not_save_the_new_one(self):
         other = sm.blank_survey()
         other.add_point(sm.Point(100.0, 100.0, 1.0, ()))
+        t0 = time.perf_counter()
         tab = self.export_with(lambda t: t.set_survey(other))
+        # it gave up at once, not after also waiting for the new survey's calculation (0.6 s)
+        self.assertLess(time.perf_counter() - t0, 0.5)
         self.assertIs(tab.survey, other)
         self.assertIn("changed", tab.message.text())
 
@@ -928,6 +931,8 @@ class ExportRaceTests(TabCase):
                 t.survey.add_point(sm.Point(9.0, 9.0, 1.0, ())),
                 t.view.refresh(),
             ),
+            "a point added silently": lambda t: t.survey.add_point(sm.Point(9.0, 9.0, 1.0, ())),
+            "survey object swapped silently": lambda t: setattr(t, "survey", syn.demo_survey()),
             "plan replaced": lambda t: t.set_survey(sm.blank_survey()),
             "file opened": lambda t: t.set_survey(syn.demo_survey()),  # a different object
         }
