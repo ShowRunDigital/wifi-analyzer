@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import traceback
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
 
@@ -23,6 +24,7 @@ SCAN_INTERVAL_S = 15.0
 POLL_INTERVAL_S = 2.0
 GRAPH_WINDOW_S = 300.0
 PALETTE = ["#1f77b4", "#d62728", "#2ca02c", "#9467bd", "#ff7f0e", "#17becf", "#8c564b", "#e377c2"]
+MAX_LOG_ROWS = 1000  # same as History's default event cap
 UNVERIFIED_RATE = "unit unverified, assumed kbps"
 
 
@@ -73,6 +75,7 @@ class App:
         self._scan_now = threading.Event()
 
         self._build()
+        self._install_exception_handler()
         root.protocol("WM_DELETE_WINDOW", self.close)
         for target in (self._scan_loop, self._conn_loop):
             threading.Thread(target=target, daemon=True).start()
@@ -201,14 +204,45 @@ class App:
             self._stop.wait(POLL_INTERVAL_S)
 
     # ------------------------------------------------------------ main thread
+    def _install_exception_handler(self) -> None:
+        # tkinter swallows callback errors into a console; a windowed exe has none.
+        self.root.report_callback_exception = self._on_callback_exception
+
+    def _on_callback_exception(self, exc_type: Any, exc: BaseException, tb: Any) -> None:
+        if sys.stderr is not None:
+            traceback.print_exception(exc_type, exc, tb)
+        messagebox.showerror(
+            "Unexpected error",
+            f"{exc_type.__name__}: {exc}\nThe window may not update correctly. "
+            "Close and reopen the program.",
+        )
+
     def _drain(self) -> None:
         try:
             while True:
-                self._handle(self._q.get_nowait())
-        except queue.Empty:
-            pass
-        if not self._stop.is_set():
-            self.root.after(250, self._drain)
+                try:
+                    item = self._q.get_nowait()
+                except queue.Empty:
+                    break
+                self._handle_safely(item)
+        finally:
+            if not self._stop.is_set():
+                self.root.after(250, self._drain)
+
+    def _handle_safely(self, item: tuple) -> None:
+        key = f"ui-{item[0]}"
+        try:
+            self._handle(item)
+        except Exception as exc:  # one bad message must not freeze the window
+            self.errors[key] = (
+                "internal",
+                f"Internal error ({type(exc).__name__}) while showing {item[0]} data. "
+                "Results may be stale.",
+            )
+            self.show_errors()
+        else:
+            if self.errors.pop(key, None) is not None:
+                self.show_errors()
 
     def _handle(self, item: tuple) -> None:
         kind = item[0]
@@ -227,7 +261,7 @@ class App:
             self.errors.pop("conn", None)
             self.latest = sample
             for ev in self.history.add(sample):
-                self.log.insert("", 0, values=(_clock(ev.time), ev.kind, ev.detail))
+                self._add_log_row(ev.time, ev.kind, ev.detail)
             self.update_connection(sample)
             self.draw_signal()
         elif kind == "error":
@@ -238,14 +272,19 @@ class App:
             self.errors[which] = (err_kind, message)
         self.show_errors()
 
+    def _add_log_row(self, when: float, kind: str, detail: str) -> None:
+        self.log.insert("", 0, values=(_clock(when), kind, detail))
+        for extra in self.log.get_children()[MAX_LOG_ROWS:]:
+            self.log.delete(extra)
+
     def show_errors(self) -> None:
         if not self.errors:
             self.banner.pack_forget()
             return
-        kinds = {k for k, _ in self.errors.values()}
-        _, message = next(iter(self.errors.values()))
+        denied = [m for k, m in self.errors.values() if k == "access_denied"]
+        message = denied[0] if denied else next(iter(self.errors.values()))[1]
         self.banner_text.configure(text=message)
-        if "access_denied" in kinds:
+        if denied:
             self.banner_btn.pack(side="right", padx=8)
         else:
             self.banner_btn.pack_forget()

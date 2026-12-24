@@ -21,13 +21,28 @@ class FakeDll:
         self.closed = 0
         self.freed: list[int] = []
         self.allocated: dict[int, ctypes.Array] = {}
+        self.sizes: dict[int, int] = {}
 
     # -- helpers
     def _alloc(self, data: bytes) -> int:
         buf = ctypes.create_string_buffer(data, max(len(data), 1))
         addr = ctypes.addressof(buf)
         self.allocated[addr] = buf
+        self.sizes[addr] = len(data)
         return addr
+
+    def string_at(self, addr, size=-1):
+        """Stand-in for ctypes.string_at that never touches memory outside a live block.
+
+        A missing bounds guard or a read after free becomes an AssertionError, not a
+        native crash.
+        """
+        assert addr in self.allocated, f"read from an address that was never allocated: {addr}"
+        assert addr not in self.freed, "read after free"
+        assert 0 <= size <= self.sizes[addr], (
+            f"read of {size} bytes from a {self.sizes[addr]}-byte block"
+        )
+        return bytes(self.allocated[addr].raw[:size])
 
     def leaked(self) -> list[int]:
         return sorted(set(self.allocated) - set(self.freed))

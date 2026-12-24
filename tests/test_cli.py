@@ -116,6 +116,13 @@ class SelfTestTests(unittest.TestCase):
         with mock.patch.object(sys, "stdout", None), mock.patch.object(sys, "stderr", None):
             self.assertEqual(cli.main(["--self-test"]), 0)
 
+    def test_help_with_no_console_exits_cleanly(self):
+        # In a --windowed exe --help has nowhere to print; it must not crash.
+        with mock.patch.object(sys, "stdout", None), mock.patch.object(sys, "stderr", None):
+            with self.assertRaises(SystemExit) as cm:
+                cli.main(["--help"])
+        self.assertEqual(cm.exception.code, 0)
+
     def test_bad_arguments_exit_2(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
             cli.main(["--no-such-flag"])

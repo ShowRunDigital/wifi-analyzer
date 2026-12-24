@@ -63,7 +63,9 @@ WiFiAnalyzer.exe --help
 ```
 
 `--help` and `--self-test` do not need tkinter or Windows. A windowed exe has no
-console, which is why `--report` exists.
+console, so it **prints nothing** for `--help` (it does not crash, and exits 0);
+read this README or run `python -m wifi_analyzer --help` instead. For the same
+reason `--self-test` has `--report FILE` to write its result to a file.
 
 ## Developing
 

@@ -21,6 +21,7 @@ RATE_SET_MAX = 126
 
 class GUID(C.Structure):
     _pack_ = 1
+    _layout_ = "ms"  # explicit; the implicit default is deprecated in Python 3.14+
     _fields_ = [
         ("Data1", C.c_uint32),
         ("Data2", C.c_uint16),
@@ -31,16 +32,19 @@ class GUID(C.Structure):
 
 class DOT11_SSID(C.Structure):
     _pack_ = 1
+    _layout_ = "ms"  # explicit; the implicit default is deprecated in Python 3.14+
     _fields_ = [("uSSIDLength", C.c_uint32), ("ucSSID", C.c_uint8 * SSID_MAX)]
 
 
 class WLAN_RATE_SET(C.Structure):
     _pack_ = 1
+    _layout_ = "ms"  # explicit; the implicit default is deprecated in Python 3.14+
     _fields_ = [("uRateSetLength", C.c_uint32), ("usRateSet", C.c_uint16 * RATE_SET_MAX)]
 
 
 class WLAN_BSS_ENTRY(C.Structure):
     _pack_ = 1
+    _layout_ = "ms"  # explicit; the implicit default is deprecated in Python 3.14+
     _fields_ = [
         ("dot11Ssid", DOT11_SSID),
         ("uPhyId", C.c_uint32),
@@ -69,11 +73,13 @@ class WLAN_BSS_LIST_HEADER(C.Structure):
     """The fixed part of WLAN_BSS_LIST; entries follow at offset 8."""
 
     _pack_ = 1
+    _layout_ = "ms"  # explicit; the implicit default is deprecated in Python 3.14+
     _fields_ = [("dwTotalSize", C.c_uint32), ("dwNumberOfItems", C.c_uint32)]
 
 
 class WLAN_INTERFACE_INFO(C.Structure):
     _pack_ = 1
+    _layout_ = "ms"  # explicit; the implicit default is deprecated in Python 3.14+
     _fields_ = [
         ("InterfaceGuid", GUID),
         ("strInterfaceDescription", C.c_uint16 * NAME_LEN),
@@ -85,6 +91,7 @@ class WLAN_INTERFACE_INFO_LIST_HEADER(C.Structure):
     """dwNumberOfItems, dwIndex; items follow at offset 8."""
 
     _pack_ = 1
+    _layout_ = "ms"  # explicit; the implicit default is deprecated in Python 3.14+
     _fields_ = [("dwNumberOfItems", C.c_uint32), ("dwIndex", C.c_uint32)]
 
 
@@ -92,6 +99,7 @@ class WLAN_CONNECTION_ATTRIBUTES(C.Structure):
     """WLAN_CONNECTION_ATTRIBUTES with WLAN_ASSOCIATION_ATTRIBUTES flattened in."""
 
     _pack_ = 1
+    _layout_ = "ms"  # explicit; the implicit default is deprecated in Python 3.14+
     _fields_ = [
         ("isState", C.c_uint32),
         ("wlanConnectionMode", C.c_uint32),

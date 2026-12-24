@@ -92,6 +92,13 @@ class ListBoundsTests(unittest.TestCase):
             r = one(syn.SynthBss(ies=ies, ie_offset=off)).records[0]
             self.assertIsNone(r.station_count, off)
 
+    def test_ie_offset_minimum_is_the_entry_size(self):
+        ies = syn.bss_load_ie(5, 100)
+        inside = one(syn.SynthBss(ies=ies, ie_offset=S.ENTRY_SIZE - 1)).records[0]
+        self.assertIsNone(inside.station_count)
+        at_min = one(syn.SynthBss(ies=ies, ie_offset=S.ENTRY_SIZE)).records[0]
+        self.assertEqual(at_min.station_count, 5)
+
     def test_ie_size_too_big(self):
         ies = syn.bss_load_ie(5, 100)
         for size in (2325, 0xFFFFFFFF):
