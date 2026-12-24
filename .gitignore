@@ -13,3 +13,10 @@ credentials.json
 .goblin-state/
 .claude/settings.json.bak-*
 # goblin-gitignore:end
+
+# Python and PyInstaller build output
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
