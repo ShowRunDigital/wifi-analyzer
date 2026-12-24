@@ -10,7 +10,7 @@ from unittest import mock
 
 from PySide6.QtCore import QEvent, QPointF, Qt
 from PySide6.QtGui import QMouseEvent, QTextDocument
-from PySide6.QtWidgets import QApplication, QLabel
+from PySide6.QtWidgets import QApplication, QLabel, QProxyStyle, QStatusBar, QStyle
 
 from qt_env import ensure_app
 from wifi_analyzer import __main__ as cli
@@ -347,6 +347,125 @@ class ChannelColorTests(unittest.TestCase):
         g.set_records(self.records(names))
         got = {g._series_color(n).name() for n in names}
         self.assertEqual(len(got), 8)
+
+
+class TabBarTests(WindowCase):
+    def bar(self, palette):
+        bar = self.win.tabs.tabBar()
+        bar.setPalette(palette)
+        bar.resize(600, bar.sizeHint().height())
+        return bar
+
+    def test_the_window_uses_the_custom_tab_bar(self):
+        self.assertIsInstance(self.win.tabs.tabBar(), ui.TabBar)
+
+    def test_selected_tab_has_an_accent_underline_from_the_palette(self):
+        for pal in (theme.light_palette(), theme.dark_palette()):
+            bar = self.bar(pal)
+            for index in (0, 2):
+                self.win.tabs.setCurrentIndex(index)
+                img = bar.grab().toImage()
+                rect = bar.tabRect(index)
+                accent = pal.highlight().color().name()
+                under = img.pixelColor(rect.center().x(), rect.bottom() - 1).name()
+                self.assertEqual(under, accent, f"tab {index}")
+                other = bar.tabRect(1 if index != 1 else 0)
+                quiet = img.pixelColor(other.center().x(), other.bottom() - 1).name()
+                self.assertNotEqual(quiet, accent, "an unselected tab has no accent line")
+
+    def test_underline_color_follows_a_palette_change(self):
+        bar = self.bar(theme.light_palette())
+        rect = bar.tabRect(0)
+        light = bar.grab().toImage().pixelColor(rect.center().x(), rect.bottom() - 1).name()
+        bar.setPalette(theme.dark_palette())
+        dark = bar.grab().toImage().pixelColor(rect.center().x(), rect.bottom() - 1).name()
+        self.assertNotEqual(light, dark)
+
+    def test_selected_text_is_bolder_and_stronger_than_the_others(self):
+        for pal in (theme.light_palette(), theme.dark_palette()):
+            bar = self.bar(pal)
+            self.win.tabs.setCurrentIndex(1)
+            self.assertTrue(bar.tab_font(1).bold())
+            self.assertFalse(bar.tab_font(0).bold())
+            window = pal.window().color()
+            strong, quiet = bar.tab_text_color(1), bar.tab_text_color(0)
+            self.assertEqual(strong.name(), pal.windowText().color().name())
+            gap = abs(strong.lightnessF() - window.lightnessF())
+            self.assertGreater(gap - abs(quiet.lightnessF() - window.lightnessF()), 0.1)
+            self.assertGreater(abs(quiet.lightnessF() - window.lightnessF()), 0.3, "still legible")
+
+    def test_no_wash_behind_the_tabs(self):
+        for pal in (theme.light_palette(), theme.dark_palette()):
+            bar = self.bar(pal)
+            img = bar.grab().toImage()
+            far = img.pixelColor(bar.width() - 6, bar.height() // 2).name()
+            self.assertEqual(far, pal.window().color().name())
+
+    def test_keyboard_focus_is_visible(self):
+        bar = self.bar(theme.light_palette())
+        plain = bar.grab().toImage()
+        with mock.patch.object(bar, "hasFocus", return_value=True):
+            focused = bar.grab().toImage()
+        self.assertNotEqual(plain, focused)
+        rect = bar.tabRect(bar.currentIndex())
+        diff = [
+            (x, y)
+            for x in range(focused.width())
+            for y in range(focused.height())
+            if focused.pixel(x, y) != plain.pixel(x, y)
+        ]
+        self.assertTrue(diff)
+        self.assertTrue(all(rect.contains(x, y) for x, y in diff), "only the current tab changes")
+
+    def test_tabs_still_switch(self):
+        self.win.tabs.tabBar().setCurrentIndex(2)
+        self.assertEqual(self.win.tabs.currentIndex(), 2)
+
+
+class FrameRecorder(QProxyStyle):
+    """Counts status bar item frames: the divider lines some styles draw around items."""
+
+    def __init__(self):
+        super().__init__("fusion")
+        self.frames = 0
+
+    def drawPrimitive(self, element, option, painter, widget=None):
+        if element == QStyle.PrimitiveElement.PE_FrameStatusBarItem:
+            self.frames += 1
+        super().drawPrimitive(element, option, painter, widget)
+
+
+class StatusBarTests(WindowCase):
+    def frames_drawn(self, bar):
+        style = FrameRecorder()
+        bar.setStyle(style)
+        top = bar.window()
+        top.show()  # items only count as visible, and get frames, once the window is shown
+        self.addCleanup(top.hide)
+        APP.processEvents()
+        bar.grab()
+        return style.frames
+
+    def test_negative_case_a_plain_status_bar_does_draw_item_frames(self):
+        bar = QStatusBar()
+        self.addCleanup(bar.deleteLater)
+        bar.addWidget(QLabel("left"), 1)
+        bar.addPermanentWidget(QLabel("right"))
+        self.assertGreater(self.frames_drawn(bar), 0, "the recorder must see frames when present")
+
+    def test_window_status_bar_draws_no_item_frames(self):
+        bar = self.win.statusBar()
+        self.assertIsInstance(bar, ui.StatusBar)
+        self.assertGreaterEqual(len(bar.findChildren(QLabel)), 2)
+        self.assertEqual(self.frames_drawn(bar), 0)
+
+    def test_status_bar_background_is_the_window_color(self):
+        for pal in (theme.light_palette(), theme.dark_palette()):
+            bar = self.win.statusBar()
+            bar.setPalette(pal)
+            bar.resize(600, 28)
+            img = bar.grab().toImage()
+            self.assertEqual(img.pixelColor(300, 14).name(), pal.window().color().name())
 
 
 class ShutdownTests(unittest.TestCase):

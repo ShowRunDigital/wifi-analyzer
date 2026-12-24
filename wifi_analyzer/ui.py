@@ -21,14 +21,26 @@ from typing import Any
 
 from PySide6.QtCore import (
     QAbstractTableModel,
+    QEvent,
     QModelIndex,
     QPersistentModelIndex,
     QRect,
     QRectF,
+    QSize,
     Qt,
     QTimer,
 )
-from PySide6.QtGui import QCloseEvent, QFont, QIcon, QPainter, QPalette, QPen
+from PySide6.QtGui import (
+    QCloseEvent,
+    QColor,
+    QFont,
+    QFontMetrics,
+    QIcon,
+    QMouseEvent,
+    QPainter,
+    QPalette,
+    QPen,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -42,9 +54,11 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QStackedWidget,
+    QStatusBar,
     QStyle,
     QStyledItemDelegate,
     QStyleOptionViewItem,
+    QTabBar,
     QTableView,
     QTableWidget,
     QTableWidgetItem,
@@ -353,6 +367,106 @@ class Banner(QFrame):
         p.end()
 
 
+class TabBar(QTabBar):
+    """Tabs painted from the palette, so they look the same in every style.
+
+    The current tab has bold, full-strength text and an accent underline (the palette's
+    highlight color, which on Windows is the user's accent color). The others are quieter.
+    The bar is filled with the window color, so no strip shows behind the tabs.
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setDrawBase(False)
+        self.setExpanding(False)
+        self.setMouseTracking(True)
+        self._hover = -1
+
+    def tab_font(self, index: int) -> QFont:
+        font = QFont(self.font())
+        font.setBold(index == self.currentIndex())
+        return font
+
+    def tab_text_color(self, index: int) -> QColor:
+        pal = self.palette()
+        text, window = (
+            pal.color(QPalette.ColorRole.WindowText),
+            pal.color(QPalette.ColorRole.Window),
+        )
+        if index == self.currentIndex():
+            return text
+        return theme.mix(text, window, 0.85 if index == self._hover else 0.68)
+
+    def tabSizeHint(self, index: int) -> QSize:
+        bold = QFont(self.font())
+        bold.setBold(True)  # always size for bold, so selecting a tab does not shift the others
+        width = QFontMetrics(bold).horizontalAdvance(self.tabText(index))
+        return QSize(width + 4 * GRID, 5 * GRID)
+
+    def minimumTabSizeHint(self, index: int) -> QSize:
+        return self.tabSizeHint(index)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        hover = self.tabAt(event.position().toPoint())
+        if hover != self._hover:
+            self._hover = hover
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._hover = -1
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, _event: object) -> None:
+        pal = self.palette()
+        window, text = (
+            pal.color(QPalette.ColorRole.Window),
+            pal.color(QPalette.ColorRole.WindowText),
+        )
+        p = QPainter(self)
+        p.fillRect(self.rect(), window)
+        rule = theme.mix(text, window, 0.15)
+        p.fillRect(0, self.height() - 1, self.width(), 1, rule)
+        current = self.currentIndex()
+        for i in range(self.count()):
+            rect = self.tabRect(i)
+            p.setFont(self.tab_font(i))
+            p.setPen(self.tab_text_color(i))
+            p.drawText(
+                rect.adjusted(0, 0, 0, -3), int(Qt.AlignmentFlag.AlignCenter), self.tabText(i)
+            )
+            if i == current:
+                p.fillRect(
+                    rect.left() + GRID // 2,
+                    rect.bottom() - 2,
+                    rect.width() - GRID,
+                    3,
+                    pal.color(QPalette.ColorRole.Highlight),
+                )
+                if self.hasFocus():
+                    p.setPen(QPen(text, 1, Qt.PenStyle.DotLine))
+                    p.setBrush(Qt.BrushStyle.NoBrush)
+                    p.drawRect(rect.adjusted(GRID // 2, GRID // 2, -GRID // 2, -5))
+        p.end()
+
+
+class Tabs(QTabWidget):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setTabBar(TabBar(self))
+        self.setDocumentMode(True)
+
+
+class StatusBar(QStatusBar):
+    """A status bar without the divider lines some styles draw around each item."""
+
+    def paintEvent(self, _event: object) -> None:
+        p = QPainter(self)
+        p.fillRect(self.rect(), self.palette().color(QPalette.ColorRole.Window))
+        p.end()
+
+
 class Placeholder(QStackedWidget):
     """Shows a message in place of content until there is content."""
 
@@ -426,8 +540,7 @@ class MainWindow(QMainWindow):
         body.addWidget(self.banner)
         self.card = ConnectionCard()
         body.addWidget(self.card)
-        self.tabs = QTabWidget()
-        self.tabs.setDocumentMode(True)
+        self.tabs = Tabs()
         self.tabs.addTab(self._build_networks(), "Networks")
         self.tabs.addTab(self._build_channels(), "Channels")
         self.tabs.addTab(self._build_connection(), "Connection")
@@ -435,6 +548,7 @@ class MainWindow(QMainWindow):
         outer.addLayout(body, 1)
         self.setCentralWidget(central)
 
+        self.setStatusBar(StatusBar())
         self.status_label = QLabel("Starting...")
         self.status_label.setTextFormat(Qt.TextFormat.PlainText)
         self.statusBar().addWidget(self.status_label, 1)
