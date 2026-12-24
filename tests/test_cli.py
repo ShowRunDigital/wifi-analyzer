@@ -71,6 +71,7 @@ class NoQtTests(unittest.TestCase):
             "graphs.py",
             "theme.py",
             "survey_ui.py",
+            "controller_ui.py",
             "survey_view.py",
             "survey_results.py",
             "survey_compare_view.py",

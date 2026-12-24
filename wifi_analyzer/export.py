@@ -121,6 +121,14 @@ def scan_to_csv(path: Path | str, records: Iterable[BssRecord]) -> None:
     _write_csv(path, SCAN_HEADER, rows)
 
 
+def controller_to_csv(
+    path: Path | str, header: Sequence[str], rows: Iterable[Sequence[str]]
+) -> None:
+    """The controller's radio table. Every cell came from a controller, so every cell is made
+    safe for a spreadsheet."""
+    _write_csv(path, header, [[csv_safe(cell) for cell in row] for row in rows])
+
+
 def _iso(epoch: float) -> str:
     return datetime.fromtimestamp(epoch, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
