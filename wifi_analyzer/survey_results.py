@@ -344,8 +344,12 @@ class ResultsPanel(QWidget):
         table may scroll, and the findings keep their minimum height."""
         need = self.overall.height() + self.checks.height() + GRID // 2
         total = sum(self.split.sizes()) or self.split.height()
+        scroll = self.split.widget(0)
+        full = scroll.widget().sizeHint().height() + 2  # the table and the note under it
         top = max(need, 70)
-        top = min(top, max(total - self.findings.minimumHeight() - self.split.handleWidth(), 70))
+        total_room = max(total - self.findings.minimumHeight() - self.split.handleWidth(), 70)
+        top = max(top, min(full, total_room))  # the note too, when the room allows
+        top = min(top, total_room)
         self.split.setSizes([top, max(total - top, 1)])
 
     def _clear_views(self) -> None:
