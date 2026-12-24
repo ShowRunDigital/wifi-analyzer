@@ -13,6 +13,7 @@ hatching the Survey tab uses for areas below the pass level.
 
 from __future__ import annotations
 
+import math
 import os
 import tempfile
 from collections.abc import Callable
@@ -36,7 +37,10 @@ from PySide6.QtGui import (
 from . import __version__, parse
 from . import analysis as an
 from . import heatmap as hm
+from . import survey_aps as sa
+from . import survey_compare as sc
 from . import survey_model as sm
+from .survey_compare_view import render_ap_image, render_diff_image
 from .survey_view import coverage_mask, nice_length, render_map_image
 
 MARGIN = 40.0
@@ -84,6 +88,13 @@ LIMITS = (
     "not a vendor's figures. Edit them to match your requirement.",
     "Channels 1, 6 and 11 are the usual non-overlapping plan for 2.4 GHz where local rules "
     "allow those channels; this program does not know your country's rules or your design.",
+    "Access point positions are ESTIMATES made from where each AP was heard strongest (a "
+    "weighted centre of its strongest readings), not measurements of where it is. An AP "
+    "outside the walked area is placed at its edge. A position placed by hand is the "
+    "surveyor's word, not a measurement.",
+    "A comparison needs two walks of the same plan. Differences within a few dB are "
+    "measurement noise and are shown as unchanged; the walks are not repeated measurements of "
+    "one thing, so a change may also come from the surveyor, the device or the time of day.",
     "This program has not been compared with a calibrated survey tool, and its survey has "
     "not yet been run on real hardware at a real site. Treat the results as indicative.",
 )
@@ -375,6 +386,52 @@ class _Doc:
             note = f"Hatched: below {spec.level_dbm} dBm. " + note
         self.para(note + " " + hm.cell_rule(spec) + "; cells are not blended.", 7.5, color=MUTED)
 
+    def _hatch_h(self, box: QRectF) -> None:
+        self.p.save()
+        self.p.setClipRect(box)
+        self.p.setPen(QPen(INK, 0.8))
+        y = box.top() + 1
+        while y < box.bottom():
+            self.p.drawLine(QPointF(box.left(), y), QPointF(box.right(), y))
+            y += 2.5
+        self.p.restore()
+
+    def diff_legend(self, cmp: sc.Comparison) -> None:
+        """The five difference classes (colour, and horizontal lines for 'got worse') and the
+        keys for the other things the difference map shows."""
+        heads = ("much worse", "worse", "unchanged", "better", "much better")
+        ranges = (
+            f"below -{sc.MUCH_DB:g} dB",
+            f"-{sc.MUCH_DB:g} to -{sc.NOISE_BAND_DB:g} dB",
+            f"within {sc.NOISE_BAND_DB:g} dB",
+            f"+{sc.NOISE_BAND_DB:g} to +{sc.MUCH_DB:g} dB",
+            f"above +{sc.MUCH_DB:g} dB",
+        )
+        sw_w = self.cw / (sc.N_CLASSES + 0.5)
+        self.ensure(52)
+        top = self.y
+        for i in range(sc.N_CLASSES):
+            box = QRectF(self.left + i * sw_w, top, sw_w - 6, 11)
+            r, g, b = sc.diff_rgb(i, False)
+            self.p.fillRect(box, QColor(r, g, b))
+            if i in (sc.C_MUCH_WORSE, sc.C_WORSE):
+                self._hatch_h(box)
+            self.p.setPen(QPen(MUTED, 0.5))
+            self.p.setBrush(Qt.BrushStyle.NoBrush)
+            self.p.drawRect(box)
+            self.draw(box.left(), top + 13, sw_w - 4, heads[i], 7.5)
+            self.draw(box.left(), top + 22, sw_w - 4, ranges[i], 7.5, color=MUTED)
+        self.y = top + 34
+        radius = _length(cmp.after, cmp.radius_m)
+        self.para(
+            "Grey vertical stripes: measured in one walk only, so not comparable. White: not "
+            f"within {radius} of a measured point in both walks, so nothing is claimed. Circles "
+            "are the after walk's points, squares the before walk's. A cell holding several "
+            "points shows the worse of its changes.",
+            7.5,
+            color=MUTED,
+        )
+
     def _hatch(self, box: QRectF) -> None:
         self.p.save()
         self.p.setClipRect(box)
@@ -524,6 +581,7 @@ def _section_settings(d: _Doc, a: an.Analysis) -> None:
 
 
 def _section_findings(d: _Doc, a: an.Analysis) -> None:
+    d.ensure(90)  # the heading stays with its first finding
     d.heading("Findings")
     if not a.findings:
         text = (
@@ -579,6 +637,154 @@ def _section_maps(d: _Doc, a: an.Analysis, plan_image: QImage | None) -> None:
         image = render_map_image(s, plan_image, grid, spec, a.values[kind], px, cover)
         d.picture(image, MAP_MAX_HEIGHT, s)
         d.legend(spec)
+
+
+def _walked(s: sm.Survey) -> str:
+    times = [p.time for p in s.points]
+    if not times:
+        return "no points measured"
+    if min(times) == max(times):
+        return _iso_time(min(times))
+    return f"{_iso_time(min(times))} to {_iso_time(max(times))}"
+
+
+def _section_comparison(
+    d: _Doc, a: an.Analysis, cmp: sc.Comparison, plan_image: QImage | None
+) -> None:
+    """The comparison with another walk. It holds no name from either survey (no SSID, BSSID,
+    AP name or file name), so masking has nothing to hide here."""
+    s = cmp.after
+    d.heading("Comparison with another walk")
+    d.para(
+        f"Before: {len(cmp.before.points)} points, walked {_walked(cmp.before)}. "
+        f"After: {len(cmp.after.points)} points, walked {_walked(cmp.after)}. Judged against "
+        f"the requirement of the survey this report is about ({cmp.requirement.profile}). "
+        f"Compared only where both walks have a measurement within {_length(s, cmp.radius_m)} "
+        "(the smaller of their two radii).",
+        9,
+    )
+    if cmp.note:
+        d.para(cmp.note, 8.5, color=MUTED)
+    rows = []
+    for row in cmp.shares:
+        if row.before_pct is None or row.after_pct is None or row.change_pp is None:
+            rows.append([row.title, row.rule, "-", "-", "-", row.verdict])
+            continue
+        rows.append(
+            [
+                row.title,
+                row.rule,
+                f"{row.before_pct:.1f} % of {_area(s, row.common_m2 or 0)}",
+                f"{row.after_pct:.1f} %",
+                f"{row.change_pp:+.1f} points",
+                row.verdict,
+            ]
+        )
+    d.table(
+        [
+            ("Requirement", 2.5),
+            ("Rule", 4.2),
+            ("Before: share of the common area", 3.0),
+            ("After", 1.6),
+            ("Change", 1.8),
+            ("Result", 2.2),
+        ],
+        rows,
+        8.5,
+    )
+    d.para(
+        "The common area is what both walks measured. Shares are rounded down and the change "
+        "is never better than the rounded shares show. A change is called improved or worse "
+        f"only if it still holds with the two walks judged {sc.NOISE_BAND_DB:g} dB apart in "
+        "the unfavourable direction; otherwise it is 'no supported change'. The co-channel "
+        "count has no dB margin, so its change is shown but not rated. " + sc.RULE_TEXT,
+        8,
+        color=MUTED,
+    )
+    ppm = s.scale.px_per_m or 1.0
+    for kind in sc.DIFF_KINDS:
+        dg = cmp.diffs[kind]
+        aspect = s.plan.width / s.plan.height
+        d.ensure(min(d.cw, MAP_MAX_HEIGHT * aspect) / aspect + 150)
+        d.heading(f"Difference map: {sc.DIFF_TITLES[kind]}")
+        d.para(
+            "After minus before, in dB. Positive is better. Only where both walks measured.",
+            8.5,
+            color=MUTED,
+        )
+        px = round(min(d.cw, 600) * MAP_PIXELS_PER_POINT)
+        marks = list(a.positions) if kind == hm.STRONGEST else None
+        d.picture(render_diff_image(cmp, kind, plan_image, px, marks), MAP_MAX_HEIGHT, s)
+        d.diff_legend(cmp)
+        areas = sc.class_areas(dg, s.plan, ppm)
+        better = sum(areas.get(c, 0.0) for c in (sc.C_BETTER, sc.C_MUCH_BETTER))
+        worse = sum(areas.get(c, 0.0) for c in (sc.C_WORSE, sc.C_MUCH_WORSE))
+        same, other = areas.get(sc.C_SAME, 0.0), areas.get(sc.C_NOT_COMPARABLE, 0.0)
+        d.para(
+            f"Area: better {_area(s, math.floor(better))} (rounded down), worse "
+            f"{_area(s, math.ceil(worse))} (rounded up), unchanged {_area(s, same)}; not "
+            f"comparable {_area(s, other)}.",
+            8.5,
+        )
+
+
+def _section_positions(d: _Doc, a: an.Analysis, plan_image: QImage | None, mask: Masker) -> None:
+    s = a.snapshot
+    d.heading("Estimated access point positions")
+    d.para(
+        "Where each AP probably is, from where it was heard strongest (a weighted centre of "
+        "its strongest readings). These are ESTIMATES, not measurements of where an AP is: "
+        "one is placed within the walked area even if the AP is outside it. A low-confidence "
+        "estimate is drawn dashed and says why. A position placed by hand (solid diamond) is "
+        "the surveyor's word.",
+        8.5,
+        color=MUTED,
+    )
+    aspect = s.plan.width / s.plan.height
+    d.ensure(min(d.cw, MAP_MAX_HEIGHT * aspect) / aspect + 60)
+    px = round(min(d.cw, 600) * MAP_PIXELS_PER_POINT)
+    d.picture(render_ap_image(s, plan_image, list(a.positions), px), MAP_MAX_HEIGHT, s)
+    names = {e.number: e for e in a.inventory}
+    ppm = s.scale.px_per_m
+    rows = []
+    for pos in a.positions:
+        e = names[pos.number]
+        where = (
+            f"{_length(s, pos.x / ppm)}, {_length(s, pos.y / ppm)}"
+            if ppm
+            else f"{pos.x:.0f}, {pos.y:.0f} px"
+        )
+        rows.append(
+            [
+                str(pos.number),
+                mask.name(e.name) if e.name else "-",
+                where,
+                sa.basis_text(pos),
+            ]
+        )
+    d.table(
+        [("AP", 1.0), ("Name", 2.4), ("From the plan's top left", 3.2), ("How it is known", 7.0)],
+        rows,
+        8,
+    )
+    d.para(
+        "AP numbers are those of the access point inventory. Positions are measured from the "
+        "plan's top left corner.",
+        8,
+        color=MUTED,
+    )
+
+
+def _compare_section(
+    d: _Doc, a: an.Analysis, cmp: sc.Comparison | None, plan_image: QImage | None
+) -> None:
+    if cmp is not None and a.checks:
+        _section_comparison(d, a, cmp, plan_image)
+
+
+def _positions_section(d: _Doc, a: an.Analysis, plan_image: QImage | None, mask: Masker) -> None:
+    if a.positions:
+        _section_positions(d, a, plan_image, mask)
 
 
 def _section_inventory(d: _Doc, a: an.Analysis, mask: Masker) -> None:
@@ -640,6 +846,7 @@ def _render(
     o: ReportOptions,
     capture: list[str] | None,
     progress: Callable[[str], None] | None,
+    comparison: sc.Comparison | None = None,
 ) -> int:
     s = a.snapshot
     now = o.now if o.now is not None else datetime.now(UTC).timestamp()
@@ -662,9 +869,11 @@ def _render(
         for step, fn in (
             ("title", lambda: _section_title(d, a, o, now)),
             ("results", lambda: _section_results(d, a)),
+            ("comparison", lambda: _compare_section(d, a, comparison, plan_image)),
             ("settings", lambda: _section_settings(d, a)),
             ("findings", lambda: _section_findings(d, a)),
             ("maps", lambda: _section_maps(d, a, plan_image)),
+            ("positions", lambda: _positions_section(d, a, plan_image, mask)),
             ("inventory", lambda: _section_inventory(d, a, mask)),
             ("limits", lambda: _section_limits(d)),
         ):
@@ -683,9 +892,12 @@ def write_pdf(
     options: ReportOptions | None = None,
     capture: list[str] | None = None,
     progress: Callable[[str], None] | None = None,
+    comparison: sc.Comparison | None = None,
 ) -> int:
     """Write the report and return its page count. Raises ReportError. Needs a Qt application
-    object (the program has one). `capture`, if given, receives every string that was drawn."""
+    object (the program has one). `capture`, if given, receives every string that was drawn.
+    `comparison`, if given, adds the comparison section; it must be for the survey the
+    analysis is of (the caller checks that)."""
     if QGuiApplication.instance() is None:
         raise ReportError("The report needs the Qt application to be running.")
     target = Path(path)
@@ -695,7 +907,7 @@ def write_pdf(
         fd, tmp_name = tempfile.mkstemp(prefix=target.name + ".", suffix=".tmp", dir=target.parent)
         os.close(fd)
         tmp = Path(tmp_name)
-        pages = _render(str(tmp), a, options, capture, progress)
+        pages = _render(str(tmp), a, options, capture, progress, comparison)
         with tmp.open("rb") as fh:
             head = fh.read(5)
         if head != b"%PDF-":

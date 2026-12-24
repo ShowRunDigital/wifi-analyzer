@@ -485,12 +485,12 @@ class FileSchemaTests(unittest.TestCase):
         self.assertEqual(back, s)
         self.assertEqual(back.requirement.profile, "Handheld scanners")
         self.assertEqual(back.ap_names, s.ap_names)
-        self.assertEqual(json.loads(survey_file.dumps(s))["schema"], 2)
+        self.assertEqual(json.loads(survey_file.dumps(s))["schema"], survey_file.SCHEMA)
 
     def test_a_schema_1_file_still_opens_and_keeps_its_pass_level(self):
         doc = json.loads(survey_file.dumps(self.sample()))
         doc["schema"] = 1
-        del doc["requirement"], doc["ap_names"]
+        del doc["requirement"], doc["ap_names"], doc["ap_positions"]
         doc["level_dbm"] = -71
         back = survey_file.loads(json.dumps(doc))
         self.assertEqual(back.requirement.profile, "Custom")
@@ -508,7 +508,7 @@ class FileSchemaTests(unittest.TestCase):
         s = syn.demo_survey()
         doc = json.loads(survey_file.dumps(s))
         doc["schema"] = 1
-        del doc["requirement"], doc["ap_names"]
+        del doc["requirement"], doc["ap_names"], doc["ap_positions"]
         back = survey_file.loads(json.dumps(doc))
         self.assertEqual(back.points, s.points)
         self.assertEqual(back.level_dbm, s.level_dbm)

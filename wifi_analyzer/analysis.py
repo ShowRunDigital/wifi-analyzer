@@ -24,8 +24,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 from . import heatmap as hm
-from . import parse
+from . import parse, survey_aps
 from . import survey_model as sm
+from .survey_aps import ApPosition
 
 EPS = 1e-6  # dB, or a fraction of an AP: float noise in the interpolation, nothing more
 KIND_PRIMARY, KIND_SECOND, KIND_COCHANNEL = "primary", "second", "cochannel"
@@ -102,6 +103,7 @@ class Analysis:
     specs: dict[str, hm.LayerSpec]
     grids: dict[str, hm.HeatGrid | None]
     values: dict[str, list[float]]  # per point, for the rings on the maps
+    positions: tuple[ApPosition, ...] = ()  # estimated or hand-placed AP positions (survey_aps)
 
 
 def survey_token(survey: sm.Survey, requirement: sm.Requirement | None = None) -> tuple:
@@ -115,6 +117,7 @@ def survey_token(survey: sm.Survey, requirement: sm.Requirement | None = None) -
         tuple(survey.points),
         req,
         tuple(sorted(survey.ap_names.items())),
+        tuple(sorted(survey.ap_positions.items())),
     )
 
 
@@ -127,6 +130,7 @@ def snapshot_of(survey: sm.Survey, requirement: sm.Requirement | None = None) ->
         survey.radius_m,
         requirement=requirement or survey.requirement,
         ap_names=dict(survey.ap_names),
+        ap_positions=dict(survey.ap_positions),
     )
 
 
@@ -566,4 +570,5 @@ def analyse(
         specs=specs,
         grids=grids,
         values=values,
+        positions=survey_aps.positions(snap, inv),
     )

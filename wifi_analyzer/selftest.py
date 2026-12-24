@@ -11,7 +11,7 @@ import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
-from . import analysis, apnames, export, monitor, parse, survey_file
+from . import analysis, apnames, export, monitor, parse, survey_aps, survey_compare, survey_file
 from . import heatmap as hm
 from . import survey_model as sm
 from . import synthetic as syn
@@ -170,6 +170,43 @@ def _check_requirements() -> None:
         raise AssertionError("a bad names file was accepted")
 
 
+def _check_compare() -> None:
+    """The difference maths and AP positions: identical walks are unchanged, a 10 dB gain is an
+    improvement only within the common radius, a place walked once is not comparable, a
+    different plan is refused, and an AP heard strongest at a corner is placed there, marked."""
+
+    def walk(*pts: tuple[float, float, int]) -> sm.Survey:
+        s = sm.Survey(sm.Plan(800, 400, None), sm.Scale(40.0, "m"), radius_m=4.0)
+        for x_m, y_m, rssi in pts:
+            reading = sm.Reading("02:00:00:00:01:01", "Corp", rssi, 36, "5 GHz")
+            s.points.append(sm.Point(x_m * 40.0, y_m * 40.0, 1.0, (reading,)))
+        return s
+
+    req = sm.DEFAULT_REQUIREMENT
+
+    def kind_at(cmp: survey_compare.Comparison, x_m: float, y_m: float) -> int:
+        g = cmp.diffs[hm.STRONGEST]
+        i = g.index_at(x_m * 40.0, y_m * 40.0)
+        assert i is not None
+        return g.classes[i]
+
+    same = survey_compare.compare(walk((5, 5, -60)), walk((5, 5, -60)), req)
+    assert kind_at(same, 5, 5) == survey_compare.C_SAME, "identical walks must be unchanged"
+    better = survey_compare.compare(walk((5, 5, -70)), walk((5, 5, -60), (16, 5, -60)), req)
+    assert kind_at(better, 5, 5) == survey_compare.C_BETTER, "a 10 dB gain is an improvement"
+    assert kind_at(better, 10, 5) == survey_compare.C_UNMEASURED, "claimed beyond the radius"
+    assert kind_at(better, 16, 5) == survey_compare.C_NOT_COMPARABLE, "one walk only"
+    noise = survey_compare.compare(walk((5, 5, -70)), walk((5, 5, -67)), req)
+    assert kind_at(noise, 5, 5) == survey_compare.C_SAME, "3 dB is noise, not improvement"
+    assert survey_compare.alignment_problem(walk((5, 5, -60)), sm.blank_survey()) is not None
+    corner = walk((0, 0, -45), (3, 0, -62), (0, 3, -63), (10, 8, -60))
+    pos = survey_aps.positions(corner, analysis.build_inventory(corner))[0]
+    assert pos.low and pos.x < 20 and pos.y < 20, pos  # near the corner, marked low confidence
+    held = walk((0, 0, -45))
+    held.set_ap_position("02:00:00:00:01:01", 80.0, 40.0)
+    assert survey_file.loads(survey_file.dumps(held)).ap_positions == held.ap_positions
+
+
 def _check_report() -> str:
     """Write a small PDF from the demo survey with a hostile network name and read it back."""
     import re
@@ -188,13 +225,19 @@ def _check_report() -> str:
     drawn: list[str] = []
     with tempfile.TemporaryDirectory(prefix="wifi-selftest-") as d:
         path = Path(d) / "report.pdf"
-        pages = report.write_pdf(path, result, report.ReportOptions(now=1.8e9), capture=drawn)
+        other = analysis.snapshot_of(syn.demo_survey_after())
+        cmp = survey_compare.compare(analysis.snapshot_of(survey), other, result.requirement)
+        pages = report.write_pdf(
+            path, result, report.ReportOptions(now=1.8e9), capture=drawn, comparison=cmp
+        )
         data = path.read_bytes()
         assert [p.name for p in Path(d).iterdir()] == ["report.pdf"]
     assert data.startswith(b"%PDF-"), data[:8]
     found = len(re.findall(rb"/Type\s*/Page(?![s\w])", data))
     assert found == pages >= 4, (found, pages)
     assert hostile in drawn, "the network name was not drawn as plain text"
+    assert "Comparison with another walk" in drawn, "the comparison is not in the report"
+    assert "Estimated access point positions" in drawn, "the AP positions are not in the report"
     return f"{pages} pages, {len(data) // 1024} KB"
 
 
@@ -226,6 +269,7 @@ CHECKS: list[tuple[str, Callable[[], str | None]]] = [
     ("heatmap interpolation, radius and not-heard values", _check_heatmap),
     ("survey file save, open and refusal of corrupt files", _check_survey_file),
     ("requirements, findings and names file", _check_requirements),
+    ("walk comparison and AP positions", _check_compare),
     ("PDF report written and read back", _check_report),
     ("main window and icon", _check_window),
 ]

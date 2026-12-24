@@ -73,6 +73,7 @@ class NoQtTests(unittest.TestCase):
             "survey_ui.py",
             "survey_view.py",
             "survey_results.py",
+            "survey_compare_view.py",
             "report.py",
         }
         self.assertTrue(allowed <= {f.name for f in files})
