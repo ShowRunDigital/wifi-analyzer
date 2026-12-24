@@ -95,6 +95,15 @@ class LayerSpec:
 AP_NAME_OVERRIDES: dict[str, str] = {}  # BSSID -> AP name; wins over the heuristic in ap_key
 
 
+def set_ap_names(names: dict[str, str]) -> None:
+    """Use `names` as the override table. The table is replaced in one step (a worker thread
+    that is mid-calculation sees the old or the new table, never a half-filled one). The
+    Survey tab calls this whenever it shows a survey, so one survey's names never leak into
+    another."""
+    global AP_NAME_OVERRIDES
+    AP_NAME_OVERRIDES = dict(names)
+
+
 def ap_key(r: Reading) -> str:
     """Which physical AP a reading belongs to. See the module docstring: an assumption."""
     name = AP_NAME_OVERRIDES.get(r.bssid)
@@ -120,6 +129,11 @@ def _best_per_ap(point: Point) -> list[Reading]:
     for r in _best_per_bssid(point):  # already strongest first
         best.setdefault(ap_key(r), r)
     return list(best.values())
+
+
+def strongest_per_ap(point: Point) -> list[Reading]:
+    """The strongest reading of each AP at a point, strongest AP first (see ap_key)."""
+    return _best_per_ap(point)
 
 
 def heard(spec: LayerSpec, point: Point) -> bool:

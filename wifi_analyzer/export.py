@@ -9,6 +9,7 @@ from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
+from .analysis import ApEntry
 from .monitor import ConnectionSample
 from .parse import BssRecord
 from .survey_model import Survey
@@ -58,6 +59,18 @@ POINTS_HEADER = [
     "rssi_dbm",
     "channel",
     "band",
+]
+
+INVENTORY_HEADER = [
+    "ap",
+    "name",
+    "bssids",
+    "ssids",
+    "band",
+    "channel",
+    "strongest_dbm",
+    "strongest_at_point",
+    "points_heard",
 ]
 
 
@@ -159,3 +172,23 @@ def points_to_csv(path: Path | str, survey: Survey) -> None:
                 + [csv_safe(r.band)]
             )
     _write_csv(path, POINTS_HEADER, rows)
+
+
+def inventory_to_csv(path: Path | str, inventory: Iterable[ApEntry]) -> None:
+    """The AP inventory, one row per radio. Names and SSIDs come from outside, so every text
+    cell is formula-protected (several values in one cell are separated by ' | ')."""
+    rows = [
+        [
+            str(e.number),
+            csv_safe(e.name),
+            csv_safe(" | ".join(e.bssids)),
+            csv_safe(" | ".join(e.ssids)),
+            csv_safe(e.band),
+            _num(e.channel),
+            str(e.strongest_dbm),
+            str(e.strongest_point),
+            str(e.points_heard),
+        ]
+        for e in inventory
+    ]
+    _write_csv(path, INVENTORY_HEADER, rows)

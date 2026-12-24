@@ -1,0 +1,558 @@
+"""The Results page of the Survey tab: requirement, pass or fail, findings, AP inventory, PDF.
+
+Qt only; the judging is in analysis.py and the PDF in report.py. The calculation can take
+seconds on a big survey (the maps are exact), so it runs on one worker thread and the page
+says so; it never starts a nested event loop. A result is tied to the survey it was made
+from: a PDF is only written while the result matches the survey exactly as it is now.
+Every piece of text from the survey (network names, AP names) is shown as plain text.
+"""
+
+from __future__ import annotations
+
+import queue
+import threading
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QFont
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from . import analysis as an
+from . import export, report
+from . import heatmap as hm
+from . import survey_model as sm
+
+if TYPE_CHECKING:
+    from .survey_ui import SurveyTab
+
+GRID = 8
+DEBOUNCE_MS = 350
+PRIVACY_HINT = "Reports hold real network names and addresses. Masking is off by default."
+DEFAULTS_HINT = (
+    "Profile numbers are this project's choices, not a standard. Edit any (it becomes "
+    "Custom); the survey file keeps them."
+)
+
+
+def _label(text: str, muted: bool = False, wrap: bool = False) -> QLabel:
+    lab = QLabel(text)
+    lab.setTextFormat(Qt.TextFormat.PlainText)
+    lab.setWordWrap(wrap)
+    if muted:
+        lab.setEnabled(False)
+    return lab
+
+
+def profile_for(req: sm.Requirement) -> str:
+    """The profile whose numbers these are, else Custom."""
+    for name, preset in sm.PRESETS.items():
+        if name != sm.PROFILE_CUSTOM and (
+            (preset.primary_dbm, preset.second_dbm, preset.cochannel_max, preset.cochannel_dbm)
+            == (req.primary_dbm, req.second_dbm, req.cochannel_max, req.cochannel_dbm)
+        ):
+            return name
+    return sm.PROFILE_CUSTOM
+
+
+def findings_text(a: an.Analysis) -> str:
+    if not a.findings:
+        if a.checks:
+            return "No findings in the measured area for the checks above."
+        return "No findings. Nothing could be judged yet."
+    parts = []
+    for n, f in enumerate(a.findings, start=1):
+        parts.append(
+            f"{n}. {f.title}\n   {f.detail}\n   Where: {f.where}\n   Next step: {f.next_step}"
+        )
+    return "\n\n".join(parts)
+
+
+class ResultsPanel(QWidget):
+    def __init__(self, tab: SurveyTab) -> None:
+        super().__init__()
+        self.tab = tab
+        self.analysis: an.Analysis | None = None
+        self.busy = False
+        self._gen = 0
+        self._results: queue.Queue[tuple] = queue.Queue()
+        self._thread: threading.Thread | None = None
+        self._build()
+        self._poll = QTimer(self)
+        self._poll.setInterval(100)
+        self._poll.timeout.connect(self.poll)
+        self._debounce = QTimer(self)
+        self._debounce.setSingleShot(True)
+        self._debounce.setInterval(DEBOUNCE_MS)
+        self._debounce.timeout.connect(self.refresh)
+        self.load_survey()
+
+    @property
+    def requirement(self) -> sm.Requirement:
+        """The survey's own requirement: the controls show it and edit it, nothing else holds it."""
+        return self.tab.survey.requirement
+
+    # ------------------------------------------------------------------ layout
+    def _spin(self, lo: int, hi: int, suffix: str, tip: str) -> QSpinBox:
+        box = QSpinBox()
+        box.setRange(lo, hi)
+        box.setSuffix(suffix)
+        box.setToolTip(tip)
+        box.valueChanged.connect(self._on_edited)
+        return box
+
+    def _build(self) -> None:
+        col = QVBoxLayout(self)
+        col.setContentsMargins(0, 2 * GRID, 0, GRID)
+        col.setSpacing(GRID)
+
+        top = QHBoxLayout()
+        top.setSpacing(GRID)
+        self.btn_back = QPushButton("Back to the map")
+        self.btn_back.clicked.connect(lambda _c=False: self.tab.show_map())
+        top.addWidget(self.btn_back)
+        top.addWidget(_label("Requirement"))
+        self.profile_box = QComboBox()
+        for name in sm.PROFILES:
+            self.profile_box.addItem(name, name)
+        self.profile_box.currentIndexChanged.connect(self._on_profile)
+        top.addWidget(self.profile_box)
+        top.addStretch(1)
+        self.numbers_box = QCheckBox("Number the points on the map")
+        self.numbers_box.setChecked(True)
+        self.numbers_box.setToolTip(
+            "The findings refer to these numbers; go back to the map to see them"
+        )
+        self.numbers_box.toggled.connect(self._on_numbers)
+        top.addWidget(self.numbers_box)
+        col.addLayout(top)
+
+        grid = QHBoxLayout()
+        grid.setSpacing(GRID)
+        lo, hi = sm.MIN_DBM, sm.MAX_DBM
+        self.primary_spin = self._spin(
+            lo, hi, " dBm", "The strongest AP must be at least this strong"
+        )
+        self.second_spin = self._spin(
+            lo, hi, " dBm", "The second-strongest AP (another radio) at least this"
+        )
+        self.max_spin = self._spin(
+            sm.MIN_COCHANNEL,
+            sm.MAX_COCHANNEL,
+            " APs",
+            "At most this many APs, the strongest included, on the strongest AP's channel",
+        )
+        self.co_spin = self._spin(
+            lo, hi, " dBm", "An AP counts as co-channel at or above this level"
+        )
+        for text, w in (
+            ("Strongest AP at least", self.primary_spin),
+            ("Second AP at least", self.second_spin),
+            ("Co-channel: at most", self.max_spin),
+            ("at or above", self.co_spin),
+        ):
+            grid.addWidget(_label(text))
+            grid.addWidget(w)
+        grid.addStretch(1)
+        col.addLayout(grid)
+        col.addWidget(_label(DEFAULTS_HINT, muted=True, wrap=True))
+
+        row = QHBoxLayout()
+        row.setSpacing(GRID)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 0)
+        self.progress.setMaximumWidth(16 * GRID)
+        self.progress.setTextVisible(False)
+        self.progress.hide()
+        row.addWidget(self.progress)
+        self.status = _label("", wrap=True)
+        row.addWidget(self.status, 1)
+        col.addLayout(row)
+
+        self.tabs = QTabWidget()
+        # The result page scrolls, so at the smallest window every control above and below
+        # the tabs stays in view and nothing is cut off.
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        page = QWidget()
+        pl = QVBoxLayout(page)
+        pl.setContentsMargins(GRID, GRID, GRID, GRID)
+        self.overall = QLabel()
+        self.overall.setTextFormat(Qt.TextFormat.PlainText)
+        self.overall.setWordWrap(True)
+        big = QFont(self.overall.font())
+        big.setBold(True)
+        big.setPointSizeF(big.pointSizeF() * 1.3)
+        self.overall.setFont(big)
+        pl.addWidget(self.overall)
+        self.checks = QTableWidget(0, 4)
+        self.checks.setHorizontalHeaderLabels(
+            ["Requirement", "Measured area meeting it", "Worst measured", "Result"]
+        )
+        self._tame(self.checks)
+        self.checks.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for c in (1, 2, 3):
+            self.checks.horizontalHeader().setSectionResizeMode(
+                c, QHeaderView.ResizeMode.ResizeToContents
+            )
+        pl.addWidget(self.checks)
+        self.area_note = _label("", muted=True, wrap=True)
+        pl.addWidget(self.area_note)
+        self.findings = QPlainTextEdit()
+        self.findings.setReadOnly(True)
+        self.findings.setPlaceholderText("Findings appear here when the results are ready.")
+        self.findings.setAccessibleName("Findings")
+        self.findings.setMinimumHeight(180)
+        pl.addWidget(self.findings, 1)
+        scroll.setWidget(page)
+        self.tabs.addTab(scroll, "Results and findings")
+        self.inventory = QTableWidget(0, 8)
+        self.inventory.setHorizontalHeaderLabels(
+            [
+                "AP",
+                "Name",
+                "Address (BSSID)",
+                "Network names",
+                "Band",
+                "Channel",
+                "Strongest",
+                "Points heard",
+            ]  # fmt: skip
+        )
+        self._tame(self.inventory)
+        self.inventory.setAccessibleName("Access point inventory")
+        self.tabs.addTab(self.inventory, "Access points")
+        col.addWidget(self.tabs, 1)
+
+        grid2 = QGridLayout()
+        grid2.setSpacing(GRID)
+        self.btn_names = QPushButton("Import AP names...")
+        self.btn_names.setToolTip("A CSV file of BSSID,name. Names group and label the APs")
+        self.btn_names.clicked.connect(lambda _c=False: self.tab.on_import_names())
+        self.btn_inv = QPushButton("Export AP inventory...")
+        self.btn_inv.clicked.connect(lambda _c=False: self.on_export_inventory())
+        self.mask_box = QCheckBox("Mask BSSIDs and SSIDs in the report")
+        self.mask_box.setChecked(False)
+        self.btn_pdf = QPushButton("Save PDF report...")
+        self.btn_pdf.clicked.connect(lambda _c=False: self.on_save_pdf())
+        grid2.addWidget(self.btn_names, 0, 0)
+        grid2.addWidget(self.btn_inv, 0, 1)
+        grid2.addWidget(self.mask_box, 0, 2)
+        grid2.addWidget(self.btn_pdf, 0, 3)
+        grid2.setColumnStretch(4, 1)
+        col.addLayout(grid2)
+        col.addWidget(_label(PRIVACY_HINT, muted=True, wrap=True))
+
+    @staticmethod
+    def _tame(table: QTableWidget) -> None:
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        table.setWordWrap(True)
+        table.verticalHeader().setVisible(False)
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        table.horizontalHeader().setStretchLastSection(True)
+
+    # ------------------------------------------------------------------- state
+    def load_survey(self) -> None:
+        """Show the survey the tab now holds: its requirement, and no result yet."""
+        self._gen += 1  # a running calculation was for the previous survey
+        self.analysis = None
+        self._set_widgets(self.requirement)
+        self._set_busy(False)
+        self._clear_views()
+        self.status.setText("")
+        self._update_buttons()
+
+    def _set_widgets(self, req: sm.Requirement) -> None:
+        widgets = (
+            self.profile_box,
+            self.primary_spin,
+            self.second_spin,
+            self.max_spin,
+            self.co_spin,
+        )
+        for w in widgets:
+            w.blockSignals(True)
+        self.profile_box.setCurrentIndex(self.profile_box.findData(req.profile))
+        self.primary_spin.setValue(req.primary_dbm)
+        self.second_spin.setValue(req.second_dbm)
+        self.max_spin.setValue(req.cochannel_max)
+        self.co_spin.setValue(req.cochannel_dbm)
+        for w in widgets:
+            w.blockSignals(False)
+
+    def _read_widgets(self) -> sm.Requirement:
+        return sm.Requirement(
+            str(self.profile_box.currentData()),
+            self.primary_spin.value(),
+            self.second_spin.value(),
+            self.max_spin.value(),
+            self.co_spin.value(),
+        )
+
+    def _clear_views(self) -> None:
+        self.overall.setText("")
+        self.checks.setRowCount(0)
+        self.checks.setFixedHeight(self.checks.horizontalHeader().height() + 4)
+        self.area_note.setText("")
+        self.findings.setPlainText("")
+        self.inventory.setRowCount(0)
+
+    def _on_profile(self) -> None:
+        name = str(self.profile_box.currentData())
+        if name != sm.PROFILE_CUSTOM:
+            self._set_widgets(sm.PRESETS[name])
+        self._apply_requirement(self._read_widgets())
+
+    def _on_edited(self) -> None:
+        """A number was edited by hand: the profile is whichever one matches, else Custom."""
+        req = self._read_widgets()
+        name = profile_for(req)
+        self.profile_box.blockSignals(True)
+        self.profile_box.setCurrentIndex(self.profile_box.findData(name))
+        self.profile_box.blockSignals(False)
+        self._apply_requirement(sm.Requirement(name, req.primary_dbm, req.second_dbm,
+                                               req.cochannel_max, req.cochannel_dbm))  # fmt: skip
+
+    def _apply_requirement(self, req: sm.Requirement) -> None:
+        old = self.requirement
+        self.tab.survey.set_requirement(req)
+        if req.primary_dbm != old.primary_dbm:
+            self.tab.sync_level(req.primary_dbm)  # the map's pass level follows the requirement
+        self._stale()
+
+    def _on_numbers(self, on: bool) -> None:
+        self.tab.view.show_numbers = on
+        self.tab.view.update()
+
+    # ---------------------------------------------------------------- the calculation
+    def on_shown(self) -> None:
+        self.tab.view.show_numbers = self.numbers_box.isChecked()
+        self.refresh()
+
+    def survey_changed(self) -> None:
+        """The survey's points, scale, radius or names changed under an open or closed page."""
+        self._stale()
+
+    def _stale(self) -> None:
+        """Results no longer match the survey. Recalculate soon if the page is on screen."""
+        self._gen += 1
+        if self.busy:
+            self._set_busy(False)
+        self._update_buttons()
+        if self.tab.results_visible():
+            self.status.setText("Results are out of date; recalculating...")
+            self._debounce.start()
+
+    def is_current(self) -> bool:
+        a = self.analysis
+        return (
+            a is not None
+            and not self.busy
+            and a.token == an.survey_token(self.tab.survey, self.requirement)
+        )
+
+    def refresh(self) -> None:
+        """Start a calculation unless the shown result already matches the survey."""
+        if self.is_current():
+            return
+        self._gen += 1
+        gen = self._gen
+        survey = self.tab.survey
+        req = survey.requirement
+        if req != self._read_widgets():  # set by code, not by the controls: show what is judged
+            self._set_widgets(req)
+        token = an.survey_token(survey, req)
+        snap = an.snapshot_of(survey, req)  # frozen here, on this thread
+        self._set_busy(True)
+        self.status.setText(
+            f"Calculating the results for {len(snap.points)} points. They are exact (no point "
+            "is skipped or merged), so a big survey takes a few seconds."
+        )
+        self._thread = threading.Thread(
+            target=self._work, args=(gen, snap, req, token), daemon=True
+        )
+        self._thread.start()
+        self._poll.start()
+
+    def _work(self, gen: int, snap: sm.Survey, req: sm.Requirement, token: tuple) -> None:
+        try:
+            got = an.analyse(snap, req, cancel=lambda: gen != self._gen, token=token)
+            self._results.put((gen, got, ""))
+        except hm.Cancelled:
+            pass
+        except Exception as exc:  # the worker must report back; show the type only
+            self._results.put(
+                (gen, None, f"The results could not be calculated ({type(exc).__name__}).")
+            )
+
+    def poll(self) -> None:
+        """Take a finished calculation from the worker (a timer calls this; tests may too)."""
+        while True:
+            try:
+                gen, got, error = self._results.get_nowait()
+            except queue.Empty:
+                break
+            if gen != self._gen:
+                continue
+            self._set_busy(False)
+            if got is None:
+                self.status.setText(error + " Change a setting to try again.")
+                continue
+            self.analysis = got
+            self._show(got)
+        if not self.busy:
+            self._poll.stop()
+
+    def _set_busy(self, busy: bool) -> None:
+        self.busy = busy
+        self.progress.setVisible(busy)
+        self._update_buttons()
+
+    def _update_buttons(self) -> None:
+        self.btn_pdf.setEnabled(not self.busy)
+        self.btn_inv.setEnabled(not self.busy)
+        self.btn_names.setEnabled(not self.busy)
+
+    def shutdown(self) -> None:
+        self._gen += 1
+        self._poll.stop()
+        self._debounce.stop()
+
+    # ------------------------------------------------------------------ showing
+    def _show(self, a: an.Analysis) -> None:
+        s = a.snapshot
+        self._update_buttons()
+        if a.passed is None:
+            self.overall.setText("Not judged")
+            self.status.setText(a.note)
+        else:
+            self.overall.setText(
+                "PASS: every measured area meets the requirement"
+                if a.passed
+                else "FAIL: part of the measured area does not meet the requirement"
+            )
+            self.status.setText(
+                f"Results for {len(s.points)} points, requirement: {a.requirement.profile}."
+            )
+        self.checks.setRowCount(len(a.checks))
+        for r, c in enumerate(a.checks):
+            share = (
+                "-"
+                if c.share_pct is None
+                else f"{c.share_pct:.1f} % of {c.measured_m2 or 0:.0f} sq m"
+            )
+            for col, text in enumerate((c.rule, share, c.worst, "PASS" if c.passed else "FAIL")):
+                self.checks.setItem(r, col, QTableWidgetItem(text))
+        self.checks.resizeRowsToContents()
+        height = self.checks.horizontalHeader().height() + 4
+        height += sum(self.checks.rowHeight(r) for r in range(len(a.checks)))
+        self.checks.setFixedHeight(height)
+        if a.checks:
+            radius = s.scale.format_length(s.radius_m)
+            self.area_note.setText(
+                f"Measured area: within {radius} of a measured point. Nothing else is judged. "
+                "Cells holding measured points show the worst of them, so a share is never "
+                "better than the measurements."
+            )
+        else:
+            self.area_note.setText("")
+        self.findings.setPlainText(findings_text(a))
+        self.inventory.setRowCount(len(a.inventory))
+        for r, e in enumerate(a.inventory):
+            more = f" (+{len(e.bssids) - 1})" if len(e.bssids) > 1 else ""
+            cells = (
+                str(e.number),
+                e.name,
+                e.bssids[0] + more,
+                ", ".join(e.ssids),
+                e.band,
+                "?" if e.channel is None else str(e.channel),
+                f"{e.strongest_dbm} dBm (point {e.strongest_point})",
+                str(e.points_heard),
+            )
+            for col, text in enumerate(cells):
+                self.inventory.setItem(r, col, QTableWidgetItem(text))
+        self.inventory.resizeRowsToContents()
+
+    # ------------------------------------------------------------------- outputs
+    def on_save_pdf(self) -> None:
+        path = self.tab.prompts.save_pdf(self.tab, "survey-report.pdf")
+        if not path:
+            return
+        target = Path(path)
+        if target.suffix.lower() != ".pdf":
+            target = target.with_name(target.name + ".pdf")
+            if target.exists() and not self.tab.prompts.confirm_overwrite(self.tab, target):
+                return
+        self.export_pdf(target)
+
+    def export_pdf(self, path: Path | str) -> bool:
+        """Write the PDF of the result that is on screen, and only if it is the result of the
+        survey as it is right now. Returns True if a PDF was written."""
+        if self.busy:
+            self.status.setText("The results are still being calculated. Save when they are done.")
+            return False
+        if not self.is_current():
+            self.refresh()
+            self.status.setText(
+                "The report was not saved: the results do not match the survey as it is now. "
+                "They are being recalculated; save again when they are done."
+            )
+            return False
+        assert self.analysis is not None
+        options = report.ReportOptions(mask=self.mask_box.isChecked())
+        self.status.setText(f"Writing {Path(path).name}. This takes a few seconds...")
+        self.status.repaint()
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            pages = report.write_pdf(path, self.analysis, options)
+        except report.ReportError as exc:
+            self.tab.prompts.error(self.tab, "Save report", str(exc))
+            self.status.setText("The report was not saved.")
+            return False
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.status.setText(f"Saved {Path(path).name} ({pages} pages).")
+        return True
+
+    def on_export_inventory(self) -> None:
+        path = self.tab.prompts.save_inventory_csv(self.tab, "ap-inventory.csv")
+        if path:
+            self.export_inventory(path)
+
+    def export_inventory(self, path: Path | str) -> bool:
+        """The inventory of the survey as it is now (it does not need the calculation)."""
+        survey = self.tab.survey
+        hm.set_ap_names(survey.ap_names)
+        inv = an.build_inventory(an.snapshot_of(survey))
+        try:
+            export.inventory_to_csv(path, inv)
+        except OSError as exc:
+            self.tab.prompts.error(
+                self.tab, "Export inventory", f"Could not save the file: {exc.strerror or exc}"
+            )
+            return False
+        self.status.setText(f"Saved {Path(path).name}")
+        return True

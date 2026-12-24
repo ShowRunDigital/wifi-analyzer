@@ -23,7 +23,7 @@ from . import parse
 from . import survey_model as sm
 
 FORMAT = "wfsurvey"
-SCHEMA = 1
+SCHEMA = 2  # 2 (0.4.0) adds "requirement" and "ap_names"; schema 1 files still open
 EXTENSION = ".wfsurvey"
 
 MAX_FILE_BYTES = 64 * 1024 * 1024
@@ -161,12 +161,55 @@ def _point(raw: Any, plan: sm.Plan) -> sm.Point:
     )
 
 
+def _requirement(raw: Any) -> sm.Requirement:
+    doc = _obj(
+        raw,
+        "The requirement",
+        ("profile", "primary_dbm", "second_dbm", "cochannel_max", "cochannel_dbm"),
+    )
+    if doc["profile"] not in sm.PROFILES:
+        _fail("The requirement profile is not one this program knows.")
+    return sm.Requirement(
+        profile=doc["profile"],
+        primary_dbm=_int(doc["primary_dbm"], "The primary signal", sm.MIN_DBM, sm.MAX_DBM),
+        second_dbm=_int(doc["second_dbm"], "The second-AP signal", sm.MIN_DBM, sm.MAX_DBM),
+        cochannel_max=_int(
+            doc["cochannel_max"],
+            "The co-channel maximum",
+            sm.MIN_COCHANNEL,
+            sm.MAX_COCHANNEL,
+        ),
+        cochannel_dbm=_int(doc["cochannel_dbm"], "The co-channel level", sm.MIN_DBM, sm.MAX_DBM),
+    )
+
+
+def clean_ap_name(value: Any, what: str = "An AP name") -> str:
+    """A usable AP name (text, at most MAX_AP_NAME_CHARS after cleaning, not empty)."""
+    if not isinstance(value, str) or len(value) > 4 * sm.MAX_AP_NAME_CHARS:
+        _fail(f"{what} must be text of at most {sm.MAX_AP_NAME_CHARS} characters.")
+    name = parse.sanitize_text(value).strip()
+    if not name or len(name) > sm.MAX_AP_NAME_CHARS:
+        _fail(f"{what} must be text of 1 to {sm.MAX_AP_NAME_CHARS} characters.")
+    return name
+
+
+def _ap_names(raw: Any) -> dict[str, str]:
+    if not isinstance(raw, dict) or len(raw) > sm.MAX_AP_NAMES:
+        _fail(f"The AP names must be an object of at most {sm.MAX_AP_NAMES} entries.")
+    out: dict[str, str] = {}
+    for bssid, name in raw.items():
+        if not isinstance(bssid, str) or not _BSSID.fullmatch(bssid):
+            _fail("An AP name needs a BSSID that looks like 02:00:00:00:00:0a.")
+        out[bssid] = clean_ap_name(name)
+    return out
+
+
 def survey_from_doc(doc: Any) -> sm.Survey:
     root = _obj(
         doc,
         "The file",
         ("format", "schema", "plan", "scale", "points"),
-        ("level_dbm", "radius_m"),
+        ("level_dbm", "radius_m", "requirement", "ap_names"),
     )
     if root["format"] != FORMAT:
         _fail("This is not a Wi-Fi Analyzer survey file.")
@@ -180,6 +223,8 @@ def survey_from_doc(doc: Any) -> sm.Survey:
         )
     if schema < 1:
         _fail("The file's schema version is not valid.")
+    if schema < 2 and ("requirement" in root or "ap_names" in root):
+        _fail("The file has fields that its schema version does not have.")
     plan = _plan(root["plan"])
     points_raw = root["points"]
     if not isinstance(points_raw, list) or len(points_raw) > MAX_POINTS:
@@ -187,22 +232,32 @@ def survey_from_doc(doc: Any) -> sm.Survey:
     points = [_point(p, plan) for p in points_raw]
     if sum(len(p.readings) for p in points) > MAX_TOTAL_READINGS:
         _fail("The survey holds too many readings.")
+    level = _int(
+        root.get("level_dbm", sm.DEFAULT_LEVEL_DBM),
+        "The pass level",
+        sm.MIN_LEVEL_DBM,
+        sm.MAX_LEVEL_DBM,
+    )
+    if "requirement" in root:
+        requirement = _requirement(root["requirement"])
+    else:  # a schema 1 file: keep its pass level as the primary signal, the rest is the default
+        d = sm.DEFAULT_REQUIREMENT
+        requirement = sm.Requirement(
+            sm.PROFILE_CUSTOM, level, d.second_dbm, d.cochannel_max, d.cochannel_dbm
+        )
     survey = sm.Survey(
         plan=plan,
         scale=_scale(root["scale"]),
         points=points,
-        level_dbm=_int(
-            root.get("level_dbm", sm.DEFAULT_LEVEL_DBM),
-            "The pass level",
-            sm.MIN_LEVEL_DBM,
-            sm.MAX_LEVEL_DBM,
-        ),
+        level_dbm=level,
         radius_m=_num(
             root.get("radius_m", sm.DEFAULT_RADIUS_M),
             "The radius",
             sm.MIN_RADIUS_M,
             sm.MAX_RADIUS_M,
         ),
+        requirement=requirement,
+        ap_names=_ap_names(root.get("ap_names", {})),
     )
     survey.mark_clean()
     return survey
@@ -246,6 +301,14 @@ def survey_to_doc(survey: sm.Survey) -> dict[str, Any]:
         "scale": {"px_per_m": survey.scale.px_per_m, "unit": survey.scale.unit},
         "level_dbm": survey.level_dbm,
         "radius_m": survey.radius_m,
+        "requirement": {
+            "profile": survey.requirement.profile,
+            "primary_dbm": survey.requirement.primary_dbm,
+            "second_dbm": survey.requirement.second_dbm,
+            "cochannel_max": survey.requirement.cochannel_max,
+            "cochannel_dbm": survey.requirement.cochannel_dbm,
+        },
+        "ap_names": dict(survey.ap_names),
         "points": [
             {
                 "x": p.x,

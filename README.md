@@ -1,9 +1,10 @@
 # wifi-analyzer
 
 A Windows 11 Wi-Fi analyzer, built to help improve Cisco wireless performance.
-This is **step 2** (0.3.0): a read-only scanner and connection monitor, plus a floor-plan walk
-survey with heatmaps. Later steps (Cisco 9800 data, monitor-mode capture, reports, AP
-placement and predictive planning) are not built.
+This is **step 3** (0.4.0): a read-only scanner and connection monitor, a floor-plan walk
+survey with heatmaps, and (new) requirement results, findings, an AP inventory and a PDF
+report of the survey. Later steps (Cisco 9800 data, monitor-mode capture, AP placement and
+predictive planning) are not built.
 
 It only reads and scans. It never connects, disconnects or changes Wi-Fi profiles.
 
@@ -30,6 +31,11 @@ It only reads and scans. It never connects, disconnects or changes Wi-Fi profile
   the **radius** from a measured point. Wheel zooms, dragging pans, **Fit** shows the whole
   plan. Undo (Ctrl+Z) and Delete point; the program asks before unsaved work is lost.
   Save and open `.wfsurvey` files; export the heatmap as PNG and the points as CSV.
+- **Results** (button on the Survey tab): pick a requirement profile (Voice and video,
+  General data, Handheld scanners or Custom) and see pass or fail with the share of the
+  measured area that meets it, a list of findings with the point numbers to look for on the
+  plan, the AP inventory, and a **PDF report** (A4). See "Requirements, findings and the
+  report" below.
 - **Look**: a Qt window that follows the Windows light or dark setting. Signal is
   shown as a bar and a colour as well as the number.
 - **CSV export** of the scan list and of the connection history. Cells that
@@ -72,11 +78,13 @@ Other problems (no Wi-Fi adapter, radio off, WLAN service stopped or
 ```
 WiFiAnalyzer.exe              live scan (Windows)
 WiFiAnalyzer.exe --demo       full UI from synthetic data (any OS with PySide6)
-WiFiAnalyzer.exe --self-test  no window shown: check parsing, export, heatmaps, the survey file
-                              and that the main window builds with its icon, on synthetic
-                              data; exit 0 or 1
+WiFiAnalyzer.exe --self-test  no window shown: check parsing, export, heatmaps, the survey file,
+                              the requirement results, a small PDF report (written to a
+                              temporary folder and read back) and that the main window builds
+                              with its icon, on synthetic data; exit 0 or 1
 WiFiAnalyzer.exe --self-test --report result.txt   also write the result to a file
-WiFiAnalyzer.exe --screenshots DIR   render each tab (light and dark) to PNG in DIR, then exit
+WiFiAnalyzer.exe --screenshots DIR   render each tab and the survey Results page (light and
+                                     dark) to PNG in DIR, then exit (10 files and info.txt)
 WiFiAnalyzer.exe --help
 ```
 
@@ -118,15 +126,20 @@ Layout:
 | `parse.py` | pure bytes to records; bounds-checked, never raises on bad data |
 | `monitor.py` | connection history, roam/disconnect detection, scan rate limit |
 | `chart.py` | pure chart geometry |
-| `export.py` | CSV with formula neutralising and atomic writes |
+| `export.py` | CSV with formula neutralising and atomic writes (scan, history, points, AP inventory) |
+| `analysis.py` | requirement results, findings and the AP inventory of a survey (no Qt) |
+| `apnames.py` | the BSSID-to-name CSV import, validated as untrusted input (no Qt) |
 | `synthetic.py` | byte-buffer builders and the demo source |
 | `selftest.py` | the `--self-test` checks |
 | `ui.py` | the Qt main window, table model, connection card, screenshots |
 | `graphs.py` | the two custom-painted graphs; colours read from the palette |
+| `survey_results.py` | the Results page of the Survey tab (Qt) |
+| `report.py` | the PDF report, drawn with QPdfWriter as plain text (Qt) |
 | `theme.py` | palette-driven colours (light and dark) and signal status colours |
 | `assets/app.ico` | the app icon, made by `tools/make_icon.py` |
 
-Only `ui.py`, `graphs.py` and `theme.py` import PySide6.
+Only `ui.py`, `graphs.py`, `theme.py`, `survey_ui.py`, `survey_view.py`, `survey_results.py` and
+`report.py` import PySide6.
 
 PyInstaller (6.22.3) is used only in CI (`.github/workflows/build.yml`), which
 builds with `--onefile --windowed`, excludes the Qt modules the app does not use,
@@ -183,6 +196,42 @@ Licences: PySide6 and Qt are used under the GPL-3.0, like this project. See
   BSSIDs (access point addresses) and your floor plan. Do not commit or share them
   casually; `*.wfsurvey` is in `.gitignore`.**
 
+## Requirements, findings and the report
+
+- **Profiles** (Voice and video, General data, Handheld scanners, Custom) each set four
+  numbers: the strongest AP must be at least a *primary* level, a *second* AP (another radio,
+  not another SSID) at least a second level, and at most N APs (the strongest included) may
+  share the strongest AP's channel at or above a co-channel level. **The numbers of the
+  three profiles are this project's choices, not a standard and not vendor figures** (Voice
+  and video -67 / -72 dBm, 2 APs; General data -70 / -75, 3; Handheld scanners -72 / -77, 3;
+  co-channel level -80 dBm in all). Edit any of them; the profile becomes Custom and the
+  survey file keeps the numbers. Choosing a profile also sets the map's pass level to its
+  primary level.
+- **Pass or fail** is judged on the *measured area*: the part of the plan within the
+  survey radius of a measured point. Nothing outside it is judged. The share that meets a
+  requirement is the share of that area, taken from the same grid the heatmap paints, so the
+  worst-of-cell rule applies: a result is never better than the measurements. A share below
+  100 % is rounded down and never printed as 100 %; a requirement passes only if no measured
+  cell fails, and "not heard" never meets a level.
+- **Findings** (weak areas, poor second-AP coverage, crowded channels, 2.4 GHz APs on
+  channels other than 1, 6 and 11) name the numbered points (turn on "Number the points on
+  the map" to see them on the plan) and give a plain next step. 1, 6 and 11 are the usual
+  non-overlapping plan where local rules allow those channels; the program does not know
+  your country's rules. The survey cannot tell which APs belong to the site.
+- **AP inventory**: one row per radio (same grouping assumption as above, split by band and
+  channel): name, BSSID, SSIDs, band, channel, strongest reading and where, and how many
+  points heard it. **Import AP names** reads a CSV of `bssid,name` (UTF-8, at most 1 MB and
+  5000 rows, 64 characters per name, all or nothing; a name given to several BSSIDs makes
+  them one AP, which overrides the grouping through `heatmap.AP_NAME_OVERRIDES`). Names are
+  saved in the survey file. CSV exports neutralise formulas.
+- **PDF report** (A4): title and date, settings, results, findings, maps (strongest AP,
+  second AP, co-channel overlap, with point numbers), the inventory and a limits section.
+  All text from outside is drawn as plain text, never as markup. **Reports hold real network
+  names and addresses**: an option masks SSIDs and BSSIDs (off by default). The report is
+  written from the result you see and only if that result matches the survey as it is now.
+- The survey file is schema 2; schema 1 files still open (their pass level becomes a Custom
+  requirement) and a file from a newer version is refused with a message.
+
 ## Security notes
 
 SSIDs and beacon elements come from strangers. Every read is bounded by the
@@ -195,7 +244,8 @@ closed.
 
 - Beacon-based data only: no client counts per AP beyond what the AP advertises,
   no packet capture. The survey maps what this adapter hears at the points you measure;
-  it does not place APs, predict coverage or produce reports.
+  it does not place APs or predict coverage. Its report is limited to the laptop's adapter:
+  no noise floor, no signal-to-noise ratio, nothing from the client side.
 - Survey: stop-and-measure only (no continuous walk); floor plans are images, not PDF.
 - Survey AP counting is an **assumption**: for the second-best AP, AP count and co-channel
   overlap layers, BSSIDs on the same band and channel whose addresses differ only in the
@@ -248,3 +298,10 @@ following as untested until someone runs it:
   Windows really returns cached entries older than a requested scan, and how often, has
   not been observed on hardware.
 - The survey on a real adapter, with a real floor plan, on Windows 11, has not been run.
+- **0.4.0 results and report**: the PDF has been written and viewed only on the offscreen
+  platform (fonts there are not Windows fonts), never printed and never opened in a
+  Windows PDF viewer. The requirement profile numbers are project choices, not checked
+  against any vendor or standard. Whether 1, 6 and 11 are the right 2.4 GHz channels for
+  a given country is not checked. The AP grouping assumption has not been checked against
+  real multi-SSID access points. The new `--screenshots` Results page and the PDF
+  self-test have not run in the CI exe build yet.

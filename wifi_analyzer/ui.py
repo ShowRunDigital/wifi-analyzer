@@ -970,6 +970,32 @@ class _FakeClock:
         return self.t
 
 
+RESULTS_WAIT_S = 120.0  # a limit so a stuck calculation fails the run instead of hanging it
+
+
+def _grab_results(win: MainWindow, app: QApplication, path: Path) -> bool:
+    """Screenshot of the Survey tab's Results page, once its calculation has finished."""
+    tab = win.survey_tab
+    win.tabs.setCurrentIndex(TAB_NAMES.index("survey"))
+    tab.show_results()
+    end = time.monotonic() + RESULTS_WAIT_S
+    while tab.results.busy and time.monotonic() < end:
+        app.processEvents()
+        tab.results.poll()
+        time.sleep(0.01)
+    try:
+        if tab.results.busy or tab.results.analysis is None:
+            sys.stderr.write("The results did not finish for the screenshot.\n")
+            return False
+        app.processEvents()
+        if not win.grab().save(str(path), "PNG"):
+            sys.stderr.write(f"Could not write {path}\n")
+            return False
+        return True
+    finally:
+        tab.show_map()
+
+
 def render_screenshots(outdir: Path | str) -> int:
     """Render every tab from demo data to PNG, in light and dark. Returns an exit code."""
     out = Path(outdir)
@@ -1000,6 +1026,9 @@ def render_screenshots(outdir: Path | str) -> int:
                 if not win.grab().save(str(path), "PNG"):
                     sys.stderr.write(f"Could not write {path}\n")
                     return 1
+            path = out / f"survey-results-{scheme}.png"
+            if not _grab_results(win, app, path):
+                return 1
         info = f"style: {app.style().name()}\nplatform: {app.platformName()}\n"
         (out / "info.txt").write_text(info, encoding="utf-8")
         print(info, end="")
