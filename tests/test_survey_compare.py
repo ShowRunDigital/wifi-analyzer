@@ -205,7 +205,10 @@ class DifferenceMapTests(unittest.TestCase):
 
     def test_a_group_name_table_is_applied_to_both_walks(self):
         a1, a2 = "02:00:00:00:01:01", "02:00:00:00:09:01"
-        r = lambda b, v: sm.Reading(b, "Corp", v, 36, "5 GHz")  # noqa: E731 - test shorthand
+
+        def r(b, v):
+            return sm.Reading(b, "Corp", v, 36, "5 GHz")
+
         pts = [pt(5, 5, r(a1, -50), r(a2, -60))]
         names = {a1: "Lobby", a2: "Lobby"}  # one AP in both walks: no second AP
         cmp = sc.compare(survey(*pts), survey(*pts), sm.DEFAULT_REQUIREMENT, ap_names=names)

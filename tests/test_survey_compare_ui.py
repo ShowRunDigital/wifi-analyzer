@@ -515,7 +515,10 @@ class PaintingTests(CompareCase):
     def test_a_worse_cell_is_never_blended_into_a_neighbour(self):
         before = sm.Survey(sm.Plan(800, 400, None), sm.Scale(40.0, "m"), radius_m=4.0)
         after = sm.Survey(before.plan, before.scale, radius_m=4.0)
-        r = lambda v: sm.Reading("02:00:00:00:01:01", "Corp", v, 36, "5 GHz")  # noqa: E731
+
+        def r(v):
+            return sm.Reading("02:00:00:00:01:01", "Corp", v, 36, "5 GHz")
+
         for x in (5, 6, 7):  # a row of points; the middle one gets much worse
             before.points.append(sm.Point(x * 40.0, 200.0, 1.0, (r(-60),)))
             after.points.append(sm.Point(x * 40.0, 200.0, 1.0, (r(-85 if x == 6 else -60),)))
@@ -535,12 +538,15 @@ class PaintingTests(CompareCase):
         self.assertEqual(worse.pixelColor(i % dg.cols, i // dg.cols).alpha(), 255)
 
     def test_not_comparable_cells_are_striped_and_unmeasured_ones_are_untouched(self):
-        s = lambda v: sm.Survey(  # noqa: E731
-            sm.Plan(800, 400, None),
-            sm.Scale(40.0, "m"),
-            [sm.Point(200.0, 200.0, 1.0, (sm.Reading("02:00:00:00:01:01", "C", v, 36, "5 GHz"),))],
-            radius_m=3.0,
-        )
+        def s(v):
+            reading = sm.Reading("02:00:00:00:01:01", "C", v, 36, "5 GHz")
+            return sm.Survey(
+                sm.Plan(800, 400, None),
+                sm.Scale(40.0, "m"),
+                [sm.Point(200.0, 200.0, 1.0, (reading,))],
+                radius_m=3.0,
+            )
+
         after = s(-60)
         after.points.append(sm.Point(600.0, 200.0, 1.0, after.points[0].readings))
         cmp = sc.compare(s(-60), after, sm.DEFAULT_REQUIREMENT)
@@ -672,7 +678,10 @@ class PaintingTests(CompareCase):
         p.end()
         right = [img.pixelColor(x, y) for x in range(392, 400) for y in range(90, 110)]
         left = [img.pixelColor(x, y) for x in range(300, 380) for y in range(90, 110)]
-        inked = lambda cs: sum(1 for c in cs if c.red() < 100)  # noqa: E731
+
+        def inked(cs):
+            return sum(1 for c in cs if c.red() < 100)
+
         self.assertGreater(inked(left), 20)  # the text is to the left of the diamond
         self.assertLess(inked(right), inked(left))
 
