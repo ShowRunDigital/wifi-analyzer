@@ -1,3 +1,3 @@
-"""Windows Wi-Fi analyzer (step 1: scan list, channel graph, connection monitor)."""
+"""Windows Wi-Fi analyzer: scan list, channel graph, connection monitor."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

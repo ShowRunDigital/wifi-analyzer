@@ -1,4 +1,7 @@
-"""--self-test: exercise parsing, export and monitoring on synthetic data. No window, no Windows."""
+"""--self-test: exercise parsing, export, monitoring and the window on synthetic data.
+
+The window check builds the main window without showing it. Everything else needs neither Qt
+nor Windows."""
 
 from __future__ import annotations
 
@@ -97,7 +100,24 @@ def _check_demo() -> None:
     assert {e.kind for e in h.events} == {"roam", "disconnect", "reconnect"}
 
 
-CHECKS: list[tuple[str, Callable[[], None]]] = [
+def _check_window() -> str:
+    """Build the main window (never shown), check the icon, and report the Qt style."""
+    from . import ui
+
+    app = ui.get_app()
+    icon = ui.load_icon()
+    assert not icon.isNull(), f"icon did not load from {ui.ICON_PATH.name}"
+    assert not icon.pixmap(16, 16).isNull(), "icon has no 16 px image"
+    win = ui.MainWindow(syn.DemoSource(), demo=True, autostart=False)
+    try:
+        assert not win.windowIcon().isNull(), "window icon is empty"
+        assert win.tabs.count() == 3, win.tabs.count()
+    finally:
+        win.close()
+    return f"style: {app.style().name()}"
+
+
+CHECKS: list[tuple[str, Callable[[], str | None]]] = [
     ("structure layouts", _check_layouts),
     ("parse normal, hidden and hostile SSIDs", _check_parse_records),
     ("truncated and oversized buffers", _check_hostile_buffers),
@@ -105,6 +125,7 @@ CHECKS: list[tuple[str, Callable[[], None]]] = [
     ("CSV export and formula neutralising", _check_export),
     ("roam, disconnect and reconnect detection", _check_monitor),
     ("demo data", _check_demo),
+    ("main window and icon", _check_window),
 ]
 
 
@@ -113,12 +134,12 @@ def run() -> tuple[bool, list[str]]:
     ok = True
     for name, check in CHECKS:
         try:
-            check()
+            detail = check()
         except Exception as exc:  # a self-test must record any failure, not crash
             ok = False
             lines.append(f"FAIL {name}: {type(exc).__name__}: {exc}")
         else:
-            lines.append(f"PASS {name}")
+            lines.append(f"PASS {name}" + (f" ({detail})" if detail else ""))
     passed = sum(1 for x in lines if x.startswith("PASS"))
     lines.append(f"SELF-TEST {'PASS' if ok else 'FAIL'}: {passed}/{len(CHECKS)} checks")
     return ok, lines

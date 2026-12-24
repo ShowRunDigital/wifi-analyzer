@@ -1,4 +1,4 @@
-"""Command line entry. --help and --self-test never import tkinter or need Windows."""
+"""Command line entry. --help never imports Qt; the window needs PySide6."""
 
 from __future__ import annotations
 
@@ -42,6 +42,11 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="FILE",
         help="with --self-test: also write the result lines to FILE (useful for a windowed exe)",
     )
+    p.add_argument(
+        "--screenshots",
+        metavar="DIR",
+        help="no interaction: render each tab from demo data to PNG (light and dark) in DIR",
+    )
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return p
 
@@ -51,6 +56,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.report and not args.self_test:
         parser.error("--report only works together with --self-test")
+    if args.screenshots and (args.self_test or args.demo):
+        parser.error("--screenshots cannot be combined with --self-test or --demo")
 
     if args.self_test:
         ok, lines = selftest.run()
@@ -69,11 +76,13 @@ def main(argv: list[str] | None = None) -> int:
     except ImportError as exc:
         _write(
             sys.stderr,
-            "The window needs tkinter, which is not available in this Python "
-            f"({exc.name or exc}). Use --self-test, or install Python with Tcl/Tk.\n",
+            "The window needs PySide6, which is not available in this Python "
+            f"({exc.name or exc}). Install PySide6-Essentials, or use the packaged exe.\n",
         )
         return 1
 
+    if args.screenshots:
+        return ui.render_screenshots(args.screenshots)
     if args.demo:
         source = syn.DemoSource()
     else:

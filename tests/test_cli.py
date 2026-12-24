@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from qt_env import ensure_app
 from wifi_analyzer import __main__ as cli
 from wifi_analyzer import parse, selftest
 from wifi_analyzer import synthetic as syn
@@ -16,15 +17,16 @@ from wifi_analyzer import synthetic as syn
 ROOT = Path(__file__).resolve().parent.parent
 PKG = ROOT / "wifi_analyzer"
 
-NO_TK = (
-    "import sys; sys.modules['tkinter'] = None; "
+NO_QT = (
+    "import sys; sys.modules['PySide6'] = None; "
     "from wifi_analyzer.__main__ import main; raise SystemExit(main(sys.argv[1:]))"
 )
+QT_MODULES = {"PySide6"}
 
 
-def run_without_tkinter(*args):
+def run_without_qt(*args):
     return subprocess.run(
-        [sys.executable, "-B", "-c", NO_TK, *args],
+        [sys.executable, "-B", "-c", NO_QT, *args],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -33,58 +35,85 @@ def run_without_tkinter(*args):
     )
 
 
-def imports_tkinter(source: str) -> bool:
+def imports_qt(source: str) -> bool:
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Import) and any(
-            a.name.split(".")[0] == "tkinter" for a in node.names
+            a.name.split(".")[0] in QT_MODULES for a in node.names
         ):
             return True
-        if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == "tkinter":
+        if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] in QT_MODULES:
             return True
     return False
 
 
-class NoTkinterTests(unittest.TestCase):
-    def test_help_without_tkinter(self):
-        r = run_without_tkinter("--help")
+class NoQtTests(unittest.TestCase):
+    def test_help_without_qt(self):
+        r = run_without_qt("--help")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("--self-test", r.stdout)
-        self.assertIn("--demo", r.stdout)
+        for flag in ("--self-test", "--demo", "--screenshots"):
+            self.assertIn(flag, r.stdout)
 
-    def test_self_test_without_tkinter(self):
-        r = run_without_tkinter("--self-test")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("PASS", r.stdout)
-
-    def test_demo_without_tkinter_is_a_plain_error(self):
-        r = run_without_tkinter("--demo")
+    def test_demo_without_qt_is_a_plain_error(self):
+        r = run_without_qt("--demo")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("tkinter", r.stderr)
+        self.assertIn("PySide6", r.stderr)
         self.assertNotIn("Traceback", r.stderr)
 
-    def test_only_ui_imports_tkinter(self):
+    def test_screenshots_without_qt_is_a_plain_error(self):
+        r = run_without_qt("--screenshots", "unused")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("PySide6", r.stderr)
+
+    def test_only_the_ui_modules_import_qt(self):
         files = sorted(PKG.glob("*.py"))
-        self.assertIn(PKG / "ui.py", files)
-        self.assertGreater(len(files), 5)
+        allowed = {"ui.py", "graphs.py", "theme.py"}
+        self.assertTrue(allowed <= {f.name for f in files})
+        self.assertGreater(len(files), 8)
         offenders = [
             f.name
             for f in files
-            if f.name != "ui.py" and imports_tkinter(f.read_text(encoding="utf-8"))
+            if f.name not in allowed and imports_qt(f.read_text(encoding="utf-8"))
         ]
         self.assertEqual(offenders, [])
-        self.assertTrue(imports_tkinter((PKG / "ui.py").read_text(encoding="utf-8")))
+        for name in allowed:
+            self.assertTrue(imports_qt((PKG / name).read_text(encoding="utf-8")), name)
 
-    def test_guard_detects_a_tkinter_import(self):
-        self.assertTrue(imports_tkinter("import tkinter as tk"))
-        self.assertTrue(imports_tkinter("from tkinter import ttk"))
-        self.assertTrue(imports_tkinter("def f():\n    import tkinter.messagebox"))
-        self.assertFalse(imports_tkinter("import os\nx = 'tkinter'"))
+    def test_no_tkinter_left_anywhere(self):
+        hits = [
+            f.name
+            for f in sorted(PKG.glob("*.py")) + sorted((ROOT / "tests").glob("*.py"))
+            if "tkinter" in f.read_text(encoding="utf-8").lower() and f.name != "test_cli.py"
+        ]
+        self.assertEqual(hits, [])
 
-    def test_ui_compiles(self):
-        compile((PKG / "ui.py").read_text(encoding="utf-8"), "ui.py", "exec")
+    def test_guard_detects_a_qt_import(self):
+        self.assertTrue(imports_qt("import PySide6.QtCore"))
+        self.assertTrue(imports_qt("from PySide6.QtWidgets import QLabel"))
+        self.assertTrue(imports_qt("def f():\n    from PySide6 import QtGui"))
+        self.assertFalse(imports_qt("import os\nx = 'PySide6'"))
 
 
 class SelfTestTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        ensure_app()  # the self-test builds the main window on the offscreen platform
+
+    def test_window_check_reports_the_style_and_icon(self):
+        ok, lines = selftest.run()
+        window = [x for x in lines if "main window" in x]
+        self.assertTrue(ok, lines)
+        self.assertEqual(len(window), 1)
+        self.assertTrue(window[0].startswith("PASS"), window)
+        self.assertIn("style: fusion", window[0])  # the offscreen platform only has Fusion
+
+    def test_window_check_fails_when_the_icon_is_missing(self):
+        from wifi_analyzer import ui
+
+        with mock.patch.object(ui, "ICON_PATH", Path("/path/to/missing.ico")):
+            ok, lines = selftest.run()
+        self.assertFalse(ok)
+        self.assertTrue([x for x in lines if x.startswith("FAIL main window")], lines)
+
     def test_passes(self):
         ok, lines = selftest.run()
         self.assertTrue(ok, lines)

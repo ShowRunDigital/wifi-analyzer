@@ -1,175 +1,267 @@
-"""UI logic tests against a stub tkinter (the real one is not needed or used)."""
+"""Qt UI tests. They run on the offscreen platform: no window is ever shown on screen."""
 
-import importlib
-import queue
+import ctypes
 import sys
-import threading
-import types
+import tempfile
 import unittest
+from dataclasses import replace
+from pathlib import Path
 from unittest import mock
 
-import wifi_analyzer
+from PySide6.QtCore import QEvent, Qt
+
+from qt_env import ensure_app
+from wifi_analyzer import __main__ as cli
+from wifi_analyzer import synthetic as syn
+from wifi_analyzer import theme, ui
+from wifi_analyzer.graphs import ChannelGraph
 from wifi_analyzer.monitor import ConnectionSample, History
+from wifi_analyzer.parse import ScanResult
+
+APP = ensure_app()
 
 
-class FakeRoot:
-    def __init__(self):
-        self.after_calls = []
-        self.report_callback_exception = None
-
-    def after(self, ms, fn):
-        self.after_calls.append((ms, fn))
-
-    def protocol(self, *_a):
-        pass
+def column(window, cid):
+    return [c.id for c in ui.COLUMNS].index(cid)
 
 
-class FakeLog:
-    def __init__(self):
-        self.rows = []
-
-    def insert(self, _parent, index, values=()):
-        self.rows.insert(0 if index == 0 else len(self.rows), values)
-        return len(self.rows)
-
-    def get_children(self):
-        return tuple(range(len(self.rows)))
-
-    def delete(self, *ids):
-        for i in sorted(ids, reverse=True):
-            del self.rows[i]
+def texts(window, cid):
+    model = window.model
+    col = column(window, cid)
+    return [model.index(r, col).data(Qt.ItemDataRole.DisplayRole) for r in range(model.rowCount())]
 
 
-def load_ui(case):
-    tk = types.ModuleType("tkinter")
-    tk.Tk = object
-    tk.TclError = type("TclError", (Exception,), {})
-    tk.filedialog = mock.MagicMock(name="filedialog")
-    tk.messagebox = mock.MagicMock(name="messagebox")
-    tk.ttk = mock.MagicMock(name="ttk")
-    patcher = mock.patch.dict(sys.modules, {"tkinter": tk})
-    patcher.start()
-    case.addCleanup(patcher.stop)
-    sys.modules.pop("wifi_analyzer.ui", None)
-    ui = importlib.import_module("wifi_analyzer.ui")
-
-    def forget():
-        sys.modules.pop("wifi_analyzer.ui", None)
-        if hasattr(wifi_analyzer, "ui"):
-            delattr(wifi_analyzer, "ui")
-
-    case.addCleanup(forget)
-    return ui
+def up(t, bssid="02:00:00:00:00:0a", **kw):
+    return ConnectionSample(time=t, connected=True, ssid="Corp-Staff", bssid=bssid, **kw)
 
 
-def bare_app(ui):
-    app = ui.App.__new__(ui.App)
-    app.root = FakeRoot()
-    app.errors = {}
-    app._q = queue.Queue()
-    app._stop = threading.Event()
-    app.history = History()
-    app.log = FakeLog()
-    app.status = mock.Mock()
-    app.banner = mock.Mock()
-    app.banner_text = mock.Mock()
-    app.banner_btn = mock.Mock()
-    app.notebook = mock.Mock()
-    app.latest = None
-    app.update_connection = mock.Mock()
-    app.draw_signal = mock.Mock()
-    return app
-
-
-def up(t, bssid):
-    return ConnectionSample(time=t, connected=True, ssid="s", bssid=bssid, rssi_dbm=-60)
-
-
-class DrainTests(unittest.TestCase):
+class WindowCase(unittest.TestCase):
     def setUp(self):
-        self.ui = load_ui(self)
-        self.app = bare_app(self.ui)
+        self.win = ui.MainWindow(syn.DemoSource(), demo=True, autostart=False)
+        self.addCleanup(self.win.close)
 
-    def test_error_in_a_handler_does_not_stop_the_loop_or_other_messages(self):
-        self.app._q.put(("scan", object()))  # no .records: the handler raises
-        self.app._q.put(("conn", up(0, "02:00:00:00:00:0a")))
-        self.app._drain()
-        self.assertEqual(len(self.app.root.after_calls), 1, "after() must be rescheduled")
-        self.assertEqual(len(self.app.history.samples), 1, "later message still handled")
-        shown = self.app.banner_text.configure.call_args.kwargs["text"]
+
+class TableSortTests(WindowCase):
+    def setUp(self):
+        super().setUp()
+        base = syn.DemoSource().scan().records[0]
+        recs = [
+            replace(base, ssid="a", bssid="02:00:00:00:00:01", channel=36, utilisation_pct=9.0),
+            replace(base, ssid="b", bssid="02:00:00:00:00:02", channel=6, utilisation_pct=10.0),
+            replace(base, ssid="c", bssid="02:00:00:00:00:03", channel=149, utilisation_pct=None),
+            replace(base, ssid="d", bssid="02:00:00:00:00:04", channel=None, utilisation_pct=100.0),
+        ]
+        self.win._handle(("scan", ScanResult(recs)))
+
+    def test_channel_sorts_numerically_not_as_text(self):
+        self.win.table.sortByColumn(column(self.win, "channel"), Qt.SortOrder.AscendingOrder)
+        self.assertEqual(texts(self.win, "channel"), ["6", "36", "149", "-"])
+        self.win.table.sortByColumn(column(self.win, "channel"), Qt.SortOrder.DescendingOrder)
+        self.assertEqual(texts(self.win, "channel"), ["149", "36", "6", "-"])
+
+    def test_utilisation_sorts_numerically_with_unknown_last(self):
+        self.win.table.sortByColumn(column(self.win, "util"), Qt.SortOrder.AscendingOrder)
+        self.assertEqual(texts(self.win, "util"), ["9.0", "10.0", "100.0", "-"])
+
+    def test_default_sort_is_strongest_signal_first(self):
+        sig = [r.rssi_dbm for r in self.win.model.rows]
+        self.assertEqual(sig, sorted(sig, reverse=True))
+
+    def test_sorting_survives_a_new_scan(self):
+        self.win.table.sortByColumn(column(self.win, "channel"), Qt.SortOrder.AscendingOrder)
+        self.win._handle(("scan", syn.DemoSource().scan()))
+        chans = [r.channel for r in self.win.model.rows]
+        self.assertEqual(chans, sorted(chans))
+
+
+class BannerTests(WindowCase):
+    def test_access_denied_shows_message_and_settings_button(self):
+        self.win._handle(("error", "scan", "access_denied", "Turn on Location"))
+        self.assertFalse(self.win.banner.isHidden())
+        self.assertEqual(self.win.banner_text.text(), "Turn on Location")
+        self.assertFalse(self.win.banner_btn.isHidden())
+
+    def test_button_opens_location_settings(self):
+        self.win._handle(("error", "scan", "access_denied", "Turn on Location"))
+        with mock.patch.object(ui, "open_location_settings") as opener:
+            self.win.banner_btn.click()
+        opener.assert_called_once_with()
+
+    def test_other_errors_show_no_button(self):
+        self.win._handle(("error", "scan", "no_adapter", "No adapter"))
+        self.assertFalse(self.win.banner.isHidden())
+        self.assertTrue(self.win.banner_btn.isHidden())
+
+    def test_location_message_wins_over_other_errors(self):
+        self.win._handle(("error", "scan", "windows_error", "Some other problem"))
+        self.win._handle(("error", "conn", "access_denied", "Turn on Location"))
+        self.assertEqual(self.win.banner_text.text(), "Turn on Location")
+        self.assertFalse(self.win.banner_btn.isHidden())
+
+    def test_banner_hides_when_a_scan_succeeds_again(self):
+        self.win._handle(("error", "scan", "no_adapter", "No adapter"))
+        self.win._handle(("scan", syn.DemoSource().scan()))
+        self.assertTrue(self.win.banner.isHidden())
+
+
+class DrainTests(WindowCase):
+    def test_error_in_a_handler_does_not_stop_polling_or_other_messages(self):
+        self.win._timer.start()
+        self.win._q.put(("scan", object()))  # no .records: the handler raises
+        self.win._q.put(("conn", up(0)))
+        self.win._drain()
+        self.assertTrue(self.win._timer.isActive(), "the poll timer must keep running")
+        self.assertEqual(len(self.win.history.samples), 1, "later message still handled")
+        shown = self.win.banner_text.text()
         self.assertIn("Internal error", shown)
         self.assertIn("AttributeError", shown)
 
-    def test_reschedule_even_if_showing_the_banner_raises(self):
-        self.app._q.put(("scan", object()))
-        self.app.banner_text.configure.side_effect = RuntimeError("boom")
-        with self.assertRaises(RuntimeError):
-            self.app._drain()
-        self.assertEqual(len(self.app.root.after_calls), 1)
-
-    def test_no_reschedule_after_stop(self):
-        self.app._stop.set()
-        self.app._drain()
-        self.assertEqual(self.app.root.after_calls, [])
-
     def test_internal_error_clears_when_that_message_kind_works_again(self):
-        self.app._q.put(("conn", object()))
-        self.app._drain()
-        self.assertTrue(any(k.startswith("ui-") for k in self.app.errors))
-        self.app._q.put(("conn", up(0, "02:00:00:00:00:0a")))
-        self.app._drain()
-        self.assertFalse(any(k.startswith("ui-") for k in self.app.errors))
+        self.win._q.put(("conn", object()))
+        self.win._drain()
+        self.assertTrue(any(k.startswith("ui-") for k in self.win.errors))
+        self.win._q.put(("conn", up(0)))
+        self.win._drain()
+        self.assertFalse(any(k.startswith("ui-") for k in self.win.errors))
+        self.assertTrue(self.win.banner.isHidden())
 
-    def test_callback_exception_handler_shows_a_dialog_without_traceback(self):
-        with mock.patch.object(self.ui.traceback, "print_exception"):
-            self.app._on_callback_exception(ValueError, ValueError("bad thing"), None)
-        args = self.ui.messagebox.showerror.call_args.args
-        self.assertIn("ValueError", args[1])
-        self.assertNotIn("Traceback", args[1])
-
-    def test_callback_exception_handler_is_installed(self):
-        app = self.app
-        app._install_exception_handler()
-        self.assertEqual(app.root.report_callback_exception, app._on_callback_exception)
+    def test_unexpected_exception_hook_shows_banner_without_traceback(self):
+        with mock.patch.object(sys, "stderr", None):
+            self.win._on_callback_exception(ValueError, ValueError("bad thing"), None)
+        self.assertIn("ValueError", self.win.banner_text.text())
+        self.assertNotIn("Traceback", self.win.banner_text.text())
+        self.assertNotIn("bad thing", self.win.banner_text.text())
 
 
-class BannerTests(unittest.TestCase):
-    def setUp(self):
-        self.ui = load_ui(self)
-        self.app = bare_app(self.ui)
-
-    def test_location_button_sits_beside_the_location_message(self):
-        self.app.errors = {
-            "scan": ("windows_error", "Some other problem"),
-            "conn": ("access_denied", "Turn on Location"),
-        }
-        self.app.show_errors()
-        self.assertEqual(
-            self.app.banner_text.configure.call_args.kwargs["text"], "Turn on Location"
-        )
-        self.app.banner_btn.pack.assert_called()
-
-    def test_no_button_for_other_errors(self):
-        self.app.errors = {"scan": ("no_adapter", "No adapter")}
-        self.app.show_errors()
-        self.app.banner_btn.pack_forget.assert_called()
-        self.app.banner_btn.pack.assert_not_called()
-
-    def test_no_errors_hides_banner(self):
-        self.app.show_errors()
-        self.app.banner.pack_forget.assert_called()
-
-
-class LogCapTests(unittest.TestCase):
-    def test_roam_log_is_capped_like_history_events(self):
-        ui = load_ui(self)
-        app = bare_app(ui)
+class LogTests(WindowCase):
+    def test_log_is_capped_like_history_events(self):
         cap = History().events.maxlen
         self.assertEqual(ui.MAX_LOG_ROWS, cap)
         for i in range(cap + 25):
-            app._add_log_row(float(i), "roam", f"detail {i}")
-        self.assertEqual(len(app.log.rows), cap)
-        self.assertIn(f"detail {cap + 24}", app.log.rows[0][2])  # newest on top
+            self.win._add_log_row(float(i), "roam", f"detail {i}")
+        self.assertEqual(self.win.log.rowCount(), cap)
+        self.assertIn(f"detail {cap + 24}", self.win.log.item(0, 2).text())  # newest on top
+
+    def test_empty_log_shows_a_message_then_the_rows(self):
+        self.assertIn("No roams", self.win.log_empty.text())
+        self.assertFalse(self.win.log_stack.currentWidget() is self.win.log)
+        self.win._add_log_row(0.0, "roam", "x")
+        self.assertTrue(self.win.log_stack.currentWidget() is self.win.log)
+
+
+class ConnectionCardTests(WindowCase):
+    def test_card_shows_the_current_connection(self):
+        self.win._handle(("scan", syn.DemoSource().scan()))
+        s = syn.DemoSource().connection()
+        self.win._handle(("conn", s))
+        card = self.win.card
+        self.assertEqual(card.ssid.text(), "Corp-Staff")
+        self.assertIn("dBm", card.values["signal"].text())
+        self.assertEqual(card.values["channel"].text(), "36")
+        self.assertEqual(card.values["band"].text(), "5 GHz")  # from the scan, by BSSID
+        self.assertIn("Mbps", card.values["rx"].text())
+        self.assertIn("unverified", card.captions["rx"].text())
+
+    def test_disconnected_state(self):
+        self.win._handle(("conn", ConnectionSample(time=1.0, connected=False, note="radio off")))
+        self.assertEqual(self.win.card.ssid.text(), "Not connected")
+        self.assertEqual(self.win.card.values["signal"].text(), "-")
+
+    def test_empty_networks_message(self):
+        self.assertIn("Scanning", self.win.table_empty.text())
+        self.win._handle(("scan", ScanResult([])))
+        self.assertIn("No networks", self.win.table_empty.text())
+
+
+class PaletteTests(WindowCase):
+    def surface_pixel(self, widget):
+        widget.resize(400, 300)
+        img = widget.grab().toImage()
+        return img.pixelColor(2, 2).name()
+
+    def test_graphs_follow_a_palette_change(self):
+        self.win._handle(("scan", syn.DemoSource().scan()))
+        for graph in (self.win.channel_graph, self.win.signal_graph):
+            graph.setPalette(theme.light_palette())
+            light = self.surface_pixel(graph)
+            graph.setPalette(theme.dark_palette())
+            dark = self.surface_pixel(graph)
+            self.assertEqual(light, theme.light_palette().base().color().name(), graph)
+            self.assertEqual(dark, theme.dark_palette().base().color().name(), graph)
+
+    def test_palette_change_event_schedules_a_repaint(self):
+        graph = ChannelGraph()  # top-level, so show() really makes it visible
+        self.addCleanup(graph.deleteLater)
+        graph.resize(300, 200)
+        graph.show()
+        self.addCleanup(graph.hide)
+        APP.processEvents()
+        before = graph.paint_count
+        graph.setPalette(theme.dark_palette())
+        APP.sendEvent(graph, QEvent(QEvent.Type.PaletteChange))
+        APP.processEvents()
+        self.assertGreater(graph.paint_count, before)
+
+    def test_text_stays_readable_in_both_schemes(self):
+        for pal in (theme.light_palette(), theme.dark_palette()):
+            c = theme.colors(pal)
+            self.assertEqual(c.dark, theme.is_dark(pal))
+            for fg in (c.text, c.muted):
+                self.assertGreater(abs(fg.lightnessF() - c.surface.lightnessF()), 0.4)
+
+    def test_is_dark_detects_both(self):
+        self.assertTrue(theme.is_dark(theme.dark_palette()))
+        self.assertFalse(theme.is_dark(theme.light_palette()))
+
+
+class IconAndAppIdTests(unittest.TestCase):
+    def test_icon_loads_and_window_uses_it(self):
+        icon = ui.load_icon()
+        self.assertFalse(icon.isNull())
+        self.assertFalse(icon.pixmap(16, 16).isNull())
+        win = ui.MainWindow(syn.DemoSource(), demo=True, autostart=False)
+        self.addCleanup(win.close)
+        self.assertFalse(win.windowIcon().isNull())
+
+    def test_app_id_is_set_on_windows_only(self):
+        with mock.patch.object(sys, "platform", "linux"):
+            self.assertFalse(ui.set_app_user_model_id())
+        fake = mock.MagicMock()
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(ctypes, "windll", fake, create=True),
+        ):
+            self.assertTrue(ui.set_app_user_model_id())
+        arg = fake.shell32.SetCurrentProcessExplicitAppUserModelID.call_args.args[0]
+        self.assertNotIn(" ", arg)
+        self.assertEqual(arg, ui.APP_USER_MODEL_ID)
+
+
+class ScreenshotTests(unittest.TestCase):
+    def test_screenshots_for_every_tab_in_light_and_dark(self):
+        with tempfile.TemporaryDirectory(prefix="wifi-shots-") as d:
+            self.assertEqual(cli.main(["--screenshots", d]), 0)
+            files = sorted(p.name for p in Path(d).glob("*.png"))
+            expected = sorted(
+                f"{tab}-{scheme}.png"
+                for tab in ("networks", "channels", "connection")
+                for scheme in ("light", "dark")
+            )
+            self.assertEqual(files, expected)
+            for name in files:
+                self.assertGreater((Path(d) / name).stat().st_size, 5000, name)
+            for tab in ("networks", "channels", "connection"):
+                self.assertNotEqual(
+                    (Path(d) / f"{tab}-light.png").read_bytes(),
+                    (Path(d) / f"{tab}-dark.png").read_bytes(),
+                    f"{tab}: dark must differ from light",
+                )
+
+    def test_screenshots_dir_is_created_and_theme_restored(self):
+        with tempfile.TemporaryDirectory(prefix="wifi-shots-") as d:
+            target = Path(d) / "sub" / "dir"
+            self.assertEqual(ui.render_screenshots(target), 0)
+            self.assertEqual(len(list(target.glob("*.png"))), 6)
 
 
 if __name__ == "__main__":
