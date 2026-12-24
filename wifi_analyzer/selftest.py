@@ -7,11 +7,23 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
-from . import analysis, apnames, export, monitor, parse, survey_aps, survey_compare, survey_file
+from . import (
+    analysis,
+    apnames,
+    export,
+    monitor,
+    parse,
+    predict,
+    predict_runner,
+    survey_aps,
+    survey_compare,
+    survey_file,
+)
 from . import heatmap as hm
 from . import survey_model as sm
 from . import synthetic as syn
@@ -207,6 +219,36 @@ def _check_compare() -> None:
     assert survey_file.loads(survey_file.dumps(held)).ap_positions == held.ap_positions
 
 
+def _check_predict() -> str:
+    """Planning maths on synthetic data: the formula by hand, a wall, wall geometry and the
+    survey file's planning fields."""
+    ap = sm.VirtualAp("A", 0.0, 0.0, parse.BAND_5, 20.0)
+
+    def level(walls: list[sm.Wall]) -> float:
+        s = sm.Survey(sm.Plan(400, 100, None), sm.Scale(10.0, sm.UNIT_M))
+        s.virtual_aps, s.walls = [ap], walls
+        inp = predict.input_from(s)
+        assert inp is not None
+        return predict.rx_dbm(inp, ap, 100.0, 0.0)  # 10 m away
+
+    by_hand = 20.0 - (20 * math.log10(5200) + 20 * math.log10(10) - 28)
+    assert abs(level([]) - by_hand) < 1e-9, "10 m at 5 GHz does not match the formula"
+    wall = sm.Wall(50.0, -20.0, 50.0, 20.0, sm.MATERIAL_CUSTOM, 10.0)
+    assert abs((level([]) - level([wall])) - 10.0) < 1e-9, "a 10 dB wall must cost 10 dB"
+    aside = sm.Wall(50.0, 30.0, 50.0, 60.0, sm.MATERIAL_CUSTOM, 10.0)
+    assert level([aside]) == level([]), "a wall that is not between must change nothing"
+    assert predict.segments_intersect((0, 0), (10, 0), (10, 0), (10, 9)), "touching ends"
+    assert not predict.segments_intersect((0, 0), (10, 0), (11, 0), (15, 0)), "collinear gap"
+    demo = syn.demo_survey()
+    again = survey_file.loads(survey_file.dumps(demo))
+    assert again.walls == demo.walls and again.virtual_aps == demo.virtual_aps
+    inp = predict.input_from(demo)
+    assert inp is not None
+    walk = predict.compare_walk(inp, tuple(demo.points))
+    assert walk.summary is not None and walk.summary.n > 10, "the demo walk has no comparison"
+    return f"{len(demo.walls)} walls, {len(demo.virtual_aps)} virtual APs, {walk.summary.n} points"
+
+
 def _check_report() -> str:
     """Write a small PDF from the demo survey with a hostile network name and read it back."""
     import re
@@ -221,6 +263,15 @@ def _check_report() -> str:
     points[0] = sm.Point(points[0].x, points[0].y, points[0].time, points[0].readings + extra)
     survey = sm.Survey(base.plan, base.scale, points, radius_m=base.radius_m)
     result = analysis.analyse(survey)
+    survey.walls, survey.virtual_aps = list(base.walls), list(base.virtual_aps)
+    survey.wall_losses, survey.exponent_n = dict(base.wall_losses), base.exponent_n
+    inp = predict.input_from(survey)
+    assert inp is not None
+    forecast = predict_runner.PredictResult(
+        predict_runner.PredictRunner.make_token(inp, tuple(survey.points), {}),
+        predict.compute(inp),
+        predict.compare_walk(inp, tuple(survey.points)),
+    )
     assert result.passed is False and result.findings and len(result.inventory) >= 5
     drawn: list[str] = []
     with tempfile.TemporaryDirectory(prefix="wifi-selftest-") as d:
@@ -228,7 +279,12 @@ def _check_report() -> str:
         other = analysis.snapshot_of(syn.demo_survey_after())
         cmp = survey_compare.compare(analysis.snapshot_of(survey), other, result.requirement)
         pages = report.write_pdf(
-            path, result, report.ReportOptions(now=1.8e9), capture=drawn, comparison=cmp
+            path,
+            result,
+            report.ReportOptions(now=1.8e9),
+            capture=drawn,
+            comparison=cmp,
+            prediction=forecast,
         )
         data = path.read_bytes()
         assert [p.name for p in Path(d).iterdir()] == ["report.pdf"]
@@ -238,6 +294,8 @@ def _check_report() -> str:
     assert hostile in drawn, "the network name was not drawn as plain text"
     assert "Comparison with another walk" in drawn, "the comparison is not in the report"
     assert "Estimated access point positions" in drawn, "the AP positions are not in the report"
+    assert "Predicted coverage (planning)" in drawn, "the prediction is not in the report"
+    assert predict.BANNER.upper() + "." in drawn, "the prediction is not marked as one"
     return f"{pages} pages, {len(data) // 1024} KB"
 
 
@@ -270,6 +328,7 @@ CHECKS: list[tuple[str, Callable[[], str | None]]] = [
     ("survey file save, open and refusal of corrupt files", _check_survey_file),
     ("requirements, findings and names file", _check_requirements),
     ("walk comparison and AP positions", _check_compare),
+    ("planning prediction, walls and virtual APs", _check_predict),
     ("PDF report written and read back", _check_report),
     ("main window and icon", _check_window),
 ]

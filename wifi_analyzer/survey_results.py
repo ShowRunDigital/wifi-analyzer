@@ -448,6 +448,7 @@ class ResultsPanel(QWidget):
     # ---------------------------------------------------------------- the calculation
     def on_shown(self) -> None:
         self.tab.view.show_numbers = self.numbers_box.isChecked()
+        self.tab.planner.ensure_current()  # a prediction for the report is calculated meanwhile
         self.refresh()
 
     def survey_changed(self, compare: bool = True) -> None:
@@ -686,12 +687,21 @@ class ResultsPanel(QWidget):
                 "calculated. Save again when it is done."
             )
             return False
+        planner = self.tab.planner
+        if not planner.ensure_current():
+            self.status.setText(
+                "The report was not saved: the prediction is being calculated. Save again when "
+                "it is done."
+            )
+            return False
         options = report.ReportOptions(mask=self.mask_box.isChecked())
         self.status.setText(f"Writing {Path(path).name}. This takes a few seconds...")
         self.status.repaint()
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            extra = {} if self.tab.comparison is None else {"comparison": self.tab.comparison}
+            extra: dict = {} if self.tab.comparison is None else {"comparison": self.tab.comparison}
+            if planner.report_result() is not None:
+                extra["prediction"] = planner.report_result()
             pages = report.write_pdf(path, self.analysis, options, **extra)
         except report.ReportError as exc:
             self.tab.prompts.error(self.tab, "Save report", str(exc))

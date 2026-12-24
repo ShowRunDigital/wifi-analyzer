@@ -24,6 +24,7 @@ import queue
 import threading
 from collections.abc import Callable
 from types import ModuleType
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
@@ -46,8 +47,18 @@ from .survey_aps import ApPosition
 from .survey_compare import Comparison
 from .viewport import Viewport
 
+if TYPE_CHECKING:
+    from .survey_plan_view import PlanState
+
 # A hook that paints on the map: (painter, viewport, style, size, mark_scale).
 Overlay = Callable[[QPainter, Viewport, "SceneStyle", QSize, float], None]
+
+
+def _spv() -> ModuleType:
+    """survey_plan_view, imported late because it imports this module."""
+    from . import survey_plan_view
+
+    return survey_plan_view
 
 
 def _scv() -> ModuleType:
@@ -527,6 +538,8 @@ class SurveyView(QWidget):
     plan_clicked = Signal(float, float)  # plan pixels
     point_clicked = Signal(int)
     hovered = Signal(object)  # (x, y) in plan pixels, or None
+    ap_moved = Signal(int, float, float)  # planning: a virtual AP was dragged here (plan pixels)
+    plan_cancel = Signal()  # planning: Escape was pressed
     working_changed = Signal(bool)  # a heatmap is being calculated off the UI thread
     failed = Signal(str)  # a calculation off the UI thread failed; the text is safe to show
 
@@ -557,6 +570,8 @@ class SurveyView(QWidget):
         self.diff_kind: str | None = None  # showing that difference layer instead of the heat
         self.ap_marks: list[ApPosition] = []  # estimated and hand-placed AP positions
         self.show_aps = True
+        self.plan: PlanState | None = None  # planning mode (survey_plan_view); None: measuring
+        self._drag_ap: int | None = None
         self._diff_key: tuple | None = None
         self._diff_cache: tuple | None = None  # (images, coverage) for _diff_key
         self._press: QPointF | None = None
@@ -594,6 +609,7 @@ class SurveyView(QWidget):
         self.setCursor(
             Qt.CursorShape.CrossCursor
             if mode in ("measure", "scale", "place_ap")
+            or (mode == "plan" and self.plan is not None and self.plan.tool != "select")
             else Qt.CursorShape.ArrowCursor
         )
 
@@ -620,6 +636,10 @@ class SurveyView(QWidget):
         s = self.survey
         ppm = s.scale.px_per_m
         self._set_working(False)
+        if self.plan is not None:  # planning shows a prediction, never the measured heat
+            self.values, self.grid, self._heat = [], None, None
+            self.update()
+            return
         if self.diff_kind is not None:  # the difference map replaces the heat: nothing to compute
             self.values, self.grid, self._heat = [], None, None
             self.update()
@@ -649,7 +669,7 @@ class SurveyView(QWidget):
         self.cancel_compute()
         s, spec = self.survey, self.spec
         ppm = s.scale.px_per_m
-        if self.diff_kind is not None:
+        if self.diff_kind is not None or self.plan is not None:
             self.update()
             return
         self.values = [hm.point_value(spec, p) for p in s.points]
@@ -741,6 +761,8 @@ class SurveyView(QWidget):
 
     def value_text_at(self, x: float, y: float) -> str:
         """What the layer is at a plan position, in words (for the hover readout)."""
+        if self.plan is not None:
+            return _spv().hover_text(self.plan, self.survey, x, y)
         if self.diff_kind is not None:
             if self.comparison is None:
                 return "the comparison is being calculated..."
@@ -792,7 +814,17 @@ class SurveyView(QWidget):
         self.ap_marks = list(marks)
         self.update()
 
+    def set_plan(self, state: PlanState | None) -> None:
+        """Enter planning mode with this state, or leave it (None). A prediction replaces the
+        measured heat on the map; the two are never painted together."""
+        self.plan = state
+        self._drag_ap = None
+        self.set_mode("plan" if state is not None else "measure")
+        self.refresh()
+
     def _marks(self) -> list[ApPosition]:
+        if self.plan is not None:  # the measured AP estimates are not part of a prediction
+            return []
         return self.ap_marks if self.show_aps else []
 
     def _diff_layers(self, dark: bool) -> tuple[tuple, QImage | None] | None:
@@ -812,6 +844,8 @@ class SurveyView(QWidget):
 
     def overlays(self, dark: bool) -> tuple[Overlay | None, Overlay | None, bool]:
         """(under, over, rings): what is painted for the layer on show besides the plan."""
+        if self.plan is not None:
+            return _spv().plan_overlays(self.plan, self.survey, dark)
         marks = self._marks()
         if self.diff_kind is None:
             return None, (_scv().ap_over(marks) if marks else None), True
@@ -834,7 +868,14 @@ class SurveyView(QWidget):
     ) -> None:
         """The legend of what is on show (the map, or the difference). `ap_key` adds the line
         about AP diamonds (an exported picture has no side panel to say it)."""
-        if self.diff_kind is not None and self.comparison is not None:
+        if self.plan is not None:
+            s = self.survey
+            _spv().paint_prediction_legend(
+                p, rect, self.plan.layer, s, style, self.plan.prediction, len(s.walls),
+                len(s.virtual_aps),
+                bool(self.plan.walk is not None and self.plan.walk.entries),
+            )  # fmt: skip
+        elif self.diff_kind is not None and self.comparison is not None:
             _scv().paint_diff_legend(p, rect, self.comparison, self.diff_kind, style)
         elif self.diff_kind is not None:
             p.setPen(style.ink)
@@ -901,10 +942,23 @@ class SurveyView(QWidget):
                 best, best_d = i, d
         return best
 
+    def _hit_virtual_ap(self, pos: QPointF) -> int | None:
+        """The virtual AP under the mouse, in planning mode with the select tool."""
+        if self.plan is None or self.plan.tool != "select":
+            return None
+        best, best_d = None, 12.0
+        for i, ap in enumerate(self.survey.virtual_aps):
+            sx, sy = self.vp.to_screen(ap.x, ap.y)
+            d = math.hypot(sx - pos.x(), sy - pos.y())
+            if d <= best_d:
+                best, best_d = i, d
+        return best
+
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             self._press = self._last = event.position()
             self._panning = False
+            self._drag_ap = self._hit_virtual_ap(event.position())
             self.setFocus()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
@@ -915,7 +969,16 @@ class SurveyView(QWidget):
                 and math.hypot(pos.x() - self._press.x(), pos.y() - self._press.y()) > CLICK_SLOP_PX
             ):
                 self._panning = True
-            if self._panning and self._last is not None:
+            if self._panning and self.plan is not None and self._drag_ap is not None:
+                x, y = self._plan_pos(pos)
+                s = self.survey
+                self.plan.drag = (
+                    self._drag_ap,
+                    min(max(x, 0.0), float(s.plan.width)),
+                    min(max(y, 0.0), float(s.plan.height)),
+                )
+                self.update()
+            elif self._panning and self._last is not None:
                 self.vp.pan(pos.x() - self._last.x(), pos.y() - self._last.y())
                 self._auto_fit = False
                 self.update()
@@ -929,7 +992,12 @@ class SurveyView(QWidget):
             return
         was_pan, self._press, self._last = self._panning, None, None
         self._panning = False
+        dragged, self._drag_ap = self._drag_ap, None
         if was_pan:
+            if dragged is not None and self.plan is not None and self.plan.drag is not None:
+                i, x, y = self.plan.drag
+                self.plan.drag = None
+                self.ap_moved.emit(i, x, y)
             return
         pos = event.position()
         hit = self._hit(pos) if self.mode == "measure" else None
@@ -961,6 +1029,9 @@ class SurveyView(QWidget):
             self.vp.zoom_at(cx, cy, 0.8)
         elif key == Qt.Key.Key_0:
             self.fit()
+        elif key == Qt.Key.Key_Escape and self.plan is not None:
+            self.plan_cancel.emit()
+            return
         elif key in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down):
             step = 48
             self.vp.pan(

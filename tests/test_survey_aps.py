@@ -214,13 +214,15 @@ class FileTests(unittest.TestCase):
         again = sf.loads(sf.dumps(s))
         self.assertEqual(again.ap_positions, {"02:00:00:00:01:01": (123.5, 45.0)})
         self.assertEqual(again, s)
-        self.assertEqual(json.loads(sf.dumps(s))["schema"], 3)
+        self.assertEqual(json.loads(sf.dumps(s))["schema"], sf.SCHEMA)
 
     def test_an_older_file_without_positions_still_opens(self):
         for schema in (1, 2):
             d = self.doc()
             d["schema"] = schema
             del d["ap_positions"]
+            for key in ("walls", "virtual_aps", "wall_losses", "exponent_n"):
+                del d[key]  # the planning fields came with schema 4
             if schema == 1:
                 del d["requirement"], d["ap_names"]
             s = sf.survey_from_doc(d)
@@ -234,7 +236,7 @@ class FileTests(unittest.TestCase):
 
     def test_a_newer_schema_is_refused_with_a_clear_message(self):
         d = self.doc()
-        d["schema"] = 4
+        d["schema"] = sf.SCHEMA + 1
         with self.assertRaisesRegex(sf.SurveyFileError, "newer version"):
             sf.survey_from_doc(d)
 

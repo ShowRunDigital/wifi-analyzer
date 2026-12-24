@@ -1,10 +1,11 @@
 # wifi-analyzer
 
 A Windows 11 Wi-Fi analyzer, built to help improve Cisco wireless performance.
-This is **step 3** (0.5.0): a read-only scanner and connection monitor, a floor-plan walk
-survey with heatmaps, requirement results, findings, an AP inventory and a PDF report, and
-(new) a comparison of two walks of one plan and estimated AP positions. Later steps (Cisco
-9800 data, monitor-mode capture and predictive planning) are not built.
+This is **step 3** (0.6.0): a read-only scanner and connection monitor, a floor-plan walk
+survey with heatmaps, requirement results, findings, an AP inventory and a PDF report, a
+comparison of two walks of one plan, estimated AP positions and (new) predictive planning:
+walls and virtual APs on the plan, with a clearly marked prediction of the coverage. Later
+steps (Cisco 9800 data and monitor-mode capture) are not built.
 
 It only reads and scans. It never connects, disconnects or changes Wi-Fi profiles.
 
@@ -43,6 +44,11 @@ It only reads and scans. It never connects, disconnects or changes Wi-Fi profile
 - **AP positions**: each AP is marked on the map where it was probably heard strongest, always
   labelled as an *estimate* (a dashed outline and "low" where the confidence is low), and you
   can place or correct one by clicking the plan; those positions are saved in the survey file.
+- **Planning** (button on the Survey tab): before buying or moving an AP, draw walls (drywall,
+  glass, coated glass, brick, concrete or custom, each with an editable loss in dB), place
+  virtual APs (band, transmit power as EIRP, name; drag to move) and see a **prediction** of
+  the strongest and the second-strongest AP. It is always marked "PREDICTION, not a
+  measurement". See "Predictive planning" below.
 - **Look**: a Qt window that follows the Windows light or dark setting. Signal is
   shown as a bar and a colour as well as the number.
 - **CSV export** of the scan list and of the connection history. Cells that
@@ -91,8 +97,8 @@ WiFiAnalyzer.exe --self-test  no window shown: check parsing, export, heatmaps, 
                               with its icon, on synthetic data; exit 0 or 1
 WiFiAnalyzer.exe --self-test --report result.txt   also write the result to a file
 WiFiAnalyzer.exe --screenshots DIR   render each tab, the survey Results page and the
-                                     survey comparison (light and dark) to PNG in DIR, then
-                                     exit (12 files and info.txt)
+                                     survey comparison and the planning mode (light and dark)
+                                     to PNG in DIR, then exit (14 files and info.txt)
 WiFiAnalyzer.exe --help
 ```
 
@@ -147,6 +153,10 @@ Layout:
 | `survey_compare_runner.py` | runs the comparison on a worker thread (no Qt) |
 | `survey_compare_view.py` | paints the difference map, the AP diamonds and their legends (Qt) |
 | `survey_aps.py` | estimated and hand-placed AP positions (no Qt) |
+| `predict.py` | the planning model, wall crossings, predicted grids and the error against a walk (no Qt) |
+| `predict_runner.py` | runs a prediction on a worker thread (no Qt) |
+| `survey_plan_ui.py` | the planning panel of the Survey tab (Qt) |
+| `survey_plan_view.py` | paints the prediction, walls, virtual APs and their legend (Qt) |
 | `theme.py` | palette-driven colours (light and dark) and signal status colours |
 | `assets/app.ico` | the app icon, made by `tools/make_icon.py` |
 
@@ -246,9 +256,12 @@ Licences: PySide6 and Qt are used under the GPL-3.0, like this project. See
   `AP name n`) everywhere in the report (off by default). **Masking does not cover** any text
   inside the floor-plan picture, the times of the points or the size of the plan. The report is
   written from the result you see and only if that result matches the survey as it is now.
-- The survey file is schema 3 (0.5.0 adds `ap_positions`); schema 1 and 2 files still open
-  (a schema 1 pass level becomes a Custom requirement) and a file from a newer version is
-  refused with a message.
+- The survey file is schema 4 (0.5.0 added `ap_positions`; 0.6.0 adds the planning fields
+  `walls`, `virtual_aps`, `wall_losses` and `exponent_n`); schema 1 to 3 files still open (a
+  schema 1 pass level becomes a Custom requirement) and a file from a newer version is
+  refused with a message. A survey file is untrusted input: every planning field is checked
+  for type, range and finiteness, at most 400 walls and 32 virtual APs are accepted (more is
+  refused, never cut off), and unknown fields are refused.
 
 ## Comparing two walks and AP positions
 
@@ -298,6 +311,51 @@ All numbers and rules here are this project's own choices, not a standard.
   positions. Neither holds a network name, BSSID, AP name or file name of the other survey
   except the AP name column of the positions table, which the masking option covers.
 
+## Predictive planning
+
+A prediction is **never a measurement** and is kept apart from them: it is drawn instead of the
+measured heatmap (never under or beside it), it carries "PREDICTION, not a measurement" on the
+map itself, in the legend title, in an exported PNG and on every prediction page of the PDF,
+and it takes no part in any requirement verdict, share or finding. The PDF gets a "Predicted
+coverage (planning)" section only when the survey has a scale and at least one virtual AP.
+
+- **Model.** ITU-R P.1238 indoor model, `L(dB) = 20 log10(f_MHz) + N log10(d_m) + Pf(n) - 28`
+  with `Pf = 0` (one floor). The office exponent N = 31 at 5.2 GHz was read from a *secondary*
+  source (Wikipedia, "ITU model for indoor attenuation"); the ITU text itself was not read.
+  There is **no verified N for 2.4 or 6 GHz**: the band frequencies used (2437, 5200 and
+  6175 MHz) and the exponent there are project assumptions. Predicted level = EIRP - L - the
+  loss of every wall the straight line from the AP to the place touches or crosses (each wall
+  once; the receive antenna is taken as 0 dBi). Within 1 m of an AP the loss is held at its 1 m
+  value. Each map cell shows the value at its centre; the legend says how big a cell is.
+- **Why the default exponent is 20, not 31.** N = 31 is fitted to offices and already allows
+  for some walls, so using it together with drawn walls counts some obstruction twice. N = 20
+  is free space, so the walls you draw are the only obstruction. N is editable (15 to 40) and
+  saved; use 31 only with few or no drawn walls.
+- **Wall losses are planning estimates.** Published values at 5 GHz disagree widely (drywall
+  about 3-10 dB, glass 0-8 dB, coated glass 20-40 dB or more, brick or concrete 10-30 dB). The
+  defaults (drywall 5, glass 3, coated glass 25, brick 12, concrete 20, custom 10 dB) are this
+  project's picks inside those ranges. Editing a material changes every wall of it; a Custom
+  wall keeps its own loss. They are not calibrated to your building.
+- **No scale, no prediction.** The plan's scale turns pixels into metres; without it the
+  program says so and calculates nothing.
+- **Tools.** Draw wall (click both ends; Escape cancels), Select (click a wall or a virtual AP;
+  drag an AP to move it, or type its position), Add AP, Delete (key or button) and Undo
+  (Ctrl+Z; planning edits and point edits have separate undo lists, and planning mode undoes
+  planning edits). At most 400 walls and 32 virtual APs; adding more is refused with a message.
+- **Compared with a measured walk.** Match a virtual AP to a measured radio (the list holds the
+  radios of the AP inventory, grouped by the same assumption as everywhere else, so two radios
+  that assumption cannot tell apart are one). Each point that heard the radio then shows the
+  signed error, **predicted minus measured** (plus means the prediction was too optimistic),
+  as a small ring on the map and in a list, with a summary (mean, typical size, RMS, range).
+  A point that did not hear the radio is not counted and no error is made up for it. The
+  summary describes **only that walk and those radios**; it is never presented as an accuracy
+  figure for other places, bands or walls, and says so when it rests on fewer than 10 points.
+- **Calculated off the UI thread.** Every edit drops the old prediction at once and starts a
+  new calculation; a result that was computed from different inputs than the open ones (an
+  edit, another scale, another survey) is dropped, never shown. The report waits for a
+  prediction that matches the survey.
+- **Left out on purpose:** automatic AP placement, several floors, controller access.
+
 ## Security notes
 
 SSIDs and beacon elements come from strangers. Every read is bounded by the
@@ -310,7 +368,8 @@ closed.
 
 - Beacon-based data only: no client counts per AP beyond what the AP advertises,
   no packet capture. The survey maps what this adapter hears at the points you measure;
-  it estimates where APs are from signal strength alone and does not predict coverage. Its report is limited to the laptop's adapter:
+  it estimates where APs are from signal strength alone; coverage is only ever predicted in the
+  separate, marked planning mode, from a model that has not been calibrated to any building. Its report is limited to the laptop's adapter:
   no noise floor, no signal-to-noise ratio, nothing from the client side.
 - Survey: stop-and-measure only (no continuous walk); floor plans are images, not PDF.
 - Survey AP counting is an **assumption**: for the second-best AP, AP count and co-channel
@@ -364,6 +423,12 @@ following as untested until someone runs it:
   Windows really returns cached entries older than a requested scan, and how often, has
   not been observed on hardware.
 - The survey on a real adapter, with a real floor plan, on Windows 11, has not been run.
+- **0.6.0 planning**: the model's exponent for 2.4 and 6 GHz, the band frequencies, the
+  default wall losses and the default transmit power are project assumptions; N = 31 at 5.2 GHz
+  comes from a secondary source and the ITU text was not read. No prediction has been compared
+  with a real walk of a real building; the demo comparison is of synthetic data made with a
+  model of the same shape, so its small error says nothing about real sites. Planning has been
+  seen only on the offscreen platform.
 - **0.5.0 comparison and AP positions**: the difference scale, the 3 dB noise band, the
   estimate weights and the confidence limits are project choices and have not been checked
   against real repeat walks or against surveyed AP locations. The comparison and the new

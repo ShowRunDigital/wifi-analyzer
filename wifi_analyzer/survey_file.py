@@ -23,7 +23,8 @@ from . import parse
 from . import survey_model as sm
 
 FORMAT = "wfsurvey"
-SCHEMA = 3  # 2 (0.4.0) adds "requirement", "ap_names"; 3 (0.5.0) adds "ap_positions"; older open
+SCHEMA = 4  # 2 (0.4.0) adds "requirement", "ap_names"; 3 (0.5.0) adds "ap_positions";
+# 4 (0.6.0) adds the planning fields "walls", "virtual_aps", "wall_losses", "exponent_n"; older open
 EXTENSION = ".wfsurvey"
 
 MAX_FILE_BYTES = 64 * 1024 * 1024
@@ -220,12 +221,92 @@ def _ap_positions(raw: Any, plan: sm.Plan) -> dict[str, tuple[float, float]]:
     return out
 
 
+def _exponent(raw: Any) -> float:
+    return _num(raw, "The model exponent", sm.MIN_EXPONENT, sm.MAX_EXPONENT)
+
+
+def _wall_losses(raw: Any) -> dict[str, float]:
+    if not isinstance(raw, dict) or len(raw) > len(sm.MATERIALS):
+        _fail("The wall losses must be an object with one entry per material.")
+    out = dict(sm.DEFAULT_WALL_LOSS_DB)
+    for material, db in raw.items():
+        if material not in sm.MATERIALS:
+            _fail("A wall loss names a material this program does not know.")
+        out[material] = _num(db, f"The {material} loss", sm.MIN_WALL_DB, sm.MAX_WALL_DB)
+    return out
+
+
+def _wall(raw: Any, plan: sm.Plan) -> sm.Wall:
+    doc = _obj(raw, "A wall", ("x1", "y1", "x2", "y2", "material"), ("loss_db",))
+    material = doc["material"]
+    if material not in sm.MATERIALS:
+        _fail("A wall's material is not one this program knows.")
+    if (material == sm.MATERIAL_CUSTOM) != ("loss_db" in doc):
+        _fail("Only a custom wall has its own loss, and a custom wall must have one.")
+    w, h = float(plan.width), float(plan.height)
+    loss = (
+        _num(doc["loss_db"], "A custom wall's loss", sm.MIN_WALL_DB, sm.MAX_WALL_DB)
+        if material == sm.MATERIAL_CUSTOM
+        else None
+    )
+    try:
+        return sm.Wall(
+            _num(doc["x1"], "A wall's x", 0.0, w),
+            _num(doc["y1"], "A wall's y", 0.0, h),
+            _num(doc["x2"], "A wall's x", 0.0, w),
+            _num(doc["y2"], "A wall's y", 0.0, h),
+            material,
+            loss,
+        )
+    except ValueError:
+        _fail("A wall must have some length.")
+
+
+def _walls(raw: Any, plan: sm.Plan) -> list[sm.Wall]:
+    if not isinstance(raw, list) or len(raw) > sm.MAX_WALLS:
+        _fail(f"A survey can hold at most {sm.MAX_WALLS} walls.")
+    return [_wall(w, plan) for w in raw]
+
+
+def _virtual_ap(raw: Any, plan: sm.Plan) -> sm.VirtualAp:
+    doc = _obj(raw, "A virtual AP", ("name", "x", "y", "band", "eirp_dbm"), ("match_bssid",))
+    if doc["band"] not in parse.BANDS:
+        _fail("A virtual AP's band must be 2.4 GHz, 5 GHz or 6 GHz.")
+    match = doc.get("match_bssid")
+    if match is not None and (not isinstance(match, str) or not _BSSID.fullmatch(match)):
+        _fail("A matched radio needs a BSSID that looks like 02:00:00:00:00:0a.")
+    return sm.VirtualAp(
+        name=clean_ap_name(doc["name"], "A virtual AP's name"),
+        x=_num(doc["x"], "A virtual AP's x", 0.0, float(plan.width)),
+        y=_num(doc["y"], "A virtual AP's y", 0.0, float(plan.height)),
+        band=doc["band"],
+        eirp_dbm=_num(doc["eirp_dbm"], "A virtual AP's EIRP", sm.MIN_EIRP_DBM, sm.MAX_EIRP_DBM),
+        match_bssid=match,
+    )
+
+
+def _virtual_aps(raw: Any, plan: sm.Plan) -> list[sm.VirtualAp]:
+    if not isinstance(raw, list) or len(raw) > sm.MAX_VIRTUAL_APS:
+        _fail(f"A survey can hold at most {sm.MAX_VIRTUAL_APS} virtual APs.")
+    return [_virtual_ap(a, plan) for a in raw]
+
+
 def survey_from_doc(doc: Any) -> sm.Survey:
     root = _obj(
         doc,
         "The file",
         ("format", "schema", "plan", "scale", "points"),
-        ("level_dbm", "radius_m", "requirement", "ap_names", "ap_positions"),
+        (
+            "level_dbm",
+            "radius_m",
+            "requirement",
+            "ap_names",
+            "ap_positions",
+            "walls",
+            "virtual_aps",
+            "wall_losses",
+            "exponent_n",
+        ),
     )
     if root["format"] != FORMAT:
         _fail("This is not a Wi-Fi Analyzer survey file.")
@@ -242,6 +323,8 @@ def survey_from_doc(doc: Any) -> sm.Survey:
     if schema < 2 and ("requirement" in root or "ap_names" in root):
         _fail("The file has fields that its schema version does not have.")
     if schema < 3 and "ap_positions" in root:
+        _fail("The file has fields that its schema version does not have.")
+    if schema < 4 and any(k in root for k in ("walls", "virtual_aps", "wall_losses", "exponent_n")):
         _fail("The file has fields that its schema version does not have.")
     plan = _plan(root["plan"])
     points_raw = root["points"]
@@ -277,6 +360,10 @@ def survey_from_doc(doc: Any) -> sm.Survey:
         requirement=requirement,
         ap_names=_ap_names(root.get("ap_names", {})),
         ap_positions=_ap_positions(root.get("ap_positions", {}), plan),
+        walls=_walls(root.get("walls", []), plan),
+        virtual_aps=_virtual_aps(root.get("virtual_aps", []), plan),
+        wall_losses=_wall_losses(root.get("wall_losses", {})),
+        exponent_n=_exponent(root.get("exponent_n", sm.PREDICT_N_DEFAULT)),
     )
     survey.mark_clean()
     return survey
@@ -304,6 +391,32 @@ def loads(text: str) -> sm.Survey:
         _fail("The file holds values this program cannot use, so it is not a valid survey.")
 
 
+def _wall_doc(w: sm.Wall) -> dict[str, Any]:
+    doc: dict[str, Any] = {
+        "x1": w.x1,
+        "y1": w.y1,
+        "x2": w.x2,
+        "y2": w.y2,
+        "material": w.material,
+    }
+    if w.material == sm.MATERIAL_CUSTOM:
+        doc["loss_db"] = w.loss_db
+    return doc
+
+
+def _ap_doc(a: sm.VirtualAp) -> dict[str, Any]:
+    doc: dict[str, Any] = {
+        "name": a.name,
+        "x": a.x,
+        "y": a.y,
+        "band": a.band,
+        "eirp_dbm": a.eirp_dbm,
+    }
+    if a.match_bssid is not None:
+        doc["match_bssid"] = a.match_bssid
+    return doc
+
+
 def survey_to_doc(survey: sm.Survey) -> dict[str, Any]:
     plan = survey.plan
     plan_doc: dict[str, Any] = {
@@ -329,6 +442,10 @@ def survey_to_doc(survey: sm.Survey) -> dict[str, Any]:
         },
         "ap_names": dict(survey.ap_names),
         "ap_positions": {b: {"x": x, "y": y} for b, (x, y) in survey.ap_positions.items()},
+        "walls": [_wall_doc(w) for w in survey.walls],
+        "virtual_aps": [_ap_doc(a) for a in survey.virtual_aps],
+        "wall_losses": dict(survey.wall_losses),
+        "exponent_n": survey.exponent_n,
         "points": [
             {
                 "x": p.x,

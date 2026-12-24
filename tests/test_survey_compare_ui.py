@@ -11,7 +11,7 @@ from unittest import mock
 from PySide6.QtCore import QRectF, QSize
 from PySide6.QtGui import QColor, QImage, QPainter
 
-from qt_env import ensure_app
+from qt_env import ensure_app, wait_prediction
 from test_heatmap import CVD, delta_e
 from test_survey_results import ResultPrompts
 from test_survey_ui import FakeScanner
@@ -68,6 +68,7 @@ def wait_results(tab, safety=SAFETY_S):
         if not panel.busy and panel._thread is not None and not panel._thread.is_alive():
             panel.poll()
             if not panel.busy:
+                wait_prediction(tab)  # a report also waits for the planning prediction
                 return
         time.sleep(0.002)
     raise AssertionError("the results did not finish")
