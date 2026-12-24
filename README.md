@@ -1,7 +1,7 @@
 # wifi-analyzer
 
 A Windows 11 Wi-Fi analyzer, built to help improve Cisco wireless performance.
-This is **step 1**: a read-only scanner and connection monitor. Later steps
+This is **step 1** (the 0.2.0 release rebuilds the window in Qt): a read-only scanner and connection monitor. Later steps
 (floor-plan walk survey, Cisco 9800 data, monitor-mode capture) are not built.
 
 It only reads and scans. It never connects, disconnects or changes Wi-Fi profiles.
@@ -12,11 +12,14 @@ It only reads and scans. It never connects, disconnects or changes Wi-Fi profile
   (2.4/5/6 GHz), channel width (when the beacon says), station count and channel
   utilisation (when the AP sends a BSS Load element) and PHY type. Click a
   heading to sort. Hidden networks show as `<hidden>`.
-- **Channels**: an overlap graph per band. A dashed outline means the beacon did
-  not report a width, so 20 MHz is drawn.
-- **Connection**: your current SSID, BSSID, signal, channel and rates, polled every
-  2 seconds, with a signal-over-time graph (last 5 minutes) and a log of roams
-  (BSSID change), disconnects and reconnects.
+- **Channels**: an overlap graph per band, with labelled axes. A dashed outline
+  means the beacon did not report a width, so 20 MHz is drawn.
+- **Connection**: a card above the tabs always shows the current network, signal,
+  channel, band and link rates, polled every 2 seconds. The Connection tab adds a
+  signal-over-time graph (last 5 minutes) and a log of roams (BSSID change),
+  disconnects and reconnects.
+- **Look**: a Qt window that follows the Windows light or dark setting. Signal is
+  shown as a bar and a colour as well as the number.
 - **CSV export** of the scan list and of the connection history. Cells that
   start with `=`, `+`, `-` or `@` get a leading apostrophe so a spreadsheet will
   not run them as formulas.
@@ -56,28 +59,42 @@ Other problems (no Wi-Fi adapter, radio off, WLAN service stopped or
 
 ```
 WiFiAnalyzer.exe              live scan (Windows)
-WiFiAnalyzer.exe --demo       full UI from synthetic data (any OS with tkinter)
-WiFiAnalyzer.exe --self-test  no window: check parsing/export on synthetic data, exit 0 or 1
+WiFiAnalyzer.exe --demo       full UI from synthetic data (any OS with PySide6)
+WiFiAnalyzer.exe --self-test  no window shown: check parsing, export and that the main window
+                              builds with its icon, on synthetic data; exit 0 or 1
 WiFiAnalyzer.exe --self-test --report result.txt   also write the result to a file
+WiFiAnalyzer.exe --screenshots DIR   render each tab (light and dark) to PNG in DIR, then exit
 WiFiAnalyzer.exe --help
 ```
 
-`--help` and `--self-test` do not need tkinter or Windows. A windowed exe has no
+`--help` does not need PySide6 or Windows. A windowed exe has no
 console, so it **prints nothing** for `--help` (it does not crash, and exits 0);
 read this README or run `python -m wifi_analyzer --help` instead. For the same
 reason `--self-test` has `--report FILE` to write its result to a file.
 
 ## Developing
 
-Python 3.12 or later, standard library only at run time (ctypes + tkinter).
+Python 3.12 or later. The only run-time dependency is `PySide6-Essentials`
+(pinned in CI to 6.12.1); the Windows access uses the standard library (ctypes).
 
 ```
-python -B -m unittest discover -s tests
+python -m pip install PySide6-Essentials==6.12.1
+QT_QPA_PLATFORM=offscreen python -B -m unittest discover -s tests
 python -B -m wifi_analyzer --self-test
-ruff check wifi_analyzer tests wifi_analyzer_app.py
-ruff format --check wifi_analyzer tests wifi_analyzer_app.py
+ruff check wifi_analyzer tests tools wifi_analyzer_app.py
+ruff format --check wifi_analyzer tests tools wifi_analyzer_app.py
 python -m wifi_analyzer --demo
+python -m wifi_analyzer --screenshots out    # PNGs of every tab
+python tools/make_icon.py --check            # the committed icon matches its generator
 ```
+
+`--self-test` builds the main window (without showing it), so it needs a Qt platform. On
+Linux with no display (`DISPLAY` and `WAYLAND_DISPLAY` unset) and no `QT_QPA_PLATFORM`, it
+switches to Qt's offscreen platform by itself; `--demo` and `--screenshots` do not, so set
+`QT_QPA_PLATFORM=offscreen` yourself there.
+
+On Windows PowerShell set the platform with `$env:QT_QPA_PLATFORM = 'offscreen'`
+(and `QT_QPA_FONTDIR=C:\Windows\Fonts`) for tests and offscreen screenshots.
 
 Layout:
 
@@ -91,11 +108,21 @@ Layout:
 | `export.py` | CSV with formula neutralising and atomic writes |
 | `synthetic.py` | byte-buffer builders and the demo source |
 | `selftest.py` | the `--self-test` checks |
-| `ui.py` | tkinter UI, the only module that imports tkinter |
+| `ui.py` | the Qt main window, table model, connection card, screenshots |
+| `graphs.py` | the two custom-painted graphs; colours read from the palette |
+| `theme.py` | palette-driven colours (light and dark) and signal status colours |
+| `assets/app.ico` | the app icon, made by `tools/make_icon.py` |
+
+Only `ui.py`, `graphs.py` and `theme.py` import PySide6.
 
 PyInstaller (6.22.3) is used only in CI (`.github/workflows/build.yml`), which
-builds with `--onefile --windowed`, runs the built exe with `--self-test` and
-uploads it.
+builds with `--onefile --windowed`, excludes the Qt modules the app does not use,
+runs the built exe with `--self-test`, takes native Windows screenshots and uploads
+the exe and the screenshots as separate artifacts. The exe is much larger than the
+0.1.0 one (tens of MB, because it carries Qt); CI prints its size.
+
+Licences: PySide6 and Qt are used under the GPL-3.0, like this project. See
+`THIRD_PARTY_NOTICES.md`.
 
 ## Security notes
 
@@ -118,10 +145,12 @@ closed.
 
 ## What is unverified
 
-This was built without access to a Windows machine, a tkinter-capable Python or
-a real adapter. Treat the following as untested until someone runs it:
+The 0.1.0 exe was run on a Windows 11 laptop. The 0.2.0 Qt window has so far been
+rendered only on the offscreen platform (Fusion style) and in unit tests. Treat the
+following as untested until someone runs it:
 
-- **The UI (`ui.py`) has never been run.** It compiles and is lint-clean only.
+- **The Qt window on a real Windows 11 desktop**, including which Qt style it picks
+  (CI logs it) and how light and dark switch live.
 - **The live ctypes path has never run against real `wlanapi.dll`.** It is tested
   against a fake DLL. The calling convention and argument types were written from
   the documented signatures.
@@ -138,5 +167,4 @@ a real adapter. Treat the following as untested until someone runs it:
 - Element layouts (BSS Load, HT Operation, VHT Operation) come from Linux kernel
   headers, not the IEEE text; the code was written independently.
 - The unsigned exe has not been checked against SmartScreen or any antivirus.
-- The CI workflow has not run yet; its `Start-Process -Wait` self-test step is
-  the part most likely to need a tweak.
+- The new CI steps (exe size, native screenshots) have not run yet.

@@ -1,6 +1,6 @@
 """Pure parsing: WLAN API byte buffers to plain records.
 
-Nothing here touches Windows, ctypes pointers or tkinter. All input is
+Nothing here touches Windows, ctypes pointers or the UI toolkit. All input is
 treated as hostile: every read is bounded by the lengths given, by
 dwTotalSize for the BSS list, and by the buffer actually supplied.
 

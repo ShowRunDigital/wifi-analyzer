@@ -24,20 +24,70 @@ jobs:
       - name: Install ruff
         run: python -m pip install ruff==0.17.6
 
+      # PySide6 is needed by the tests, so it goes in before them (and before the lint, so
+      # imports resolve the same way everywhere).
+      - name: Install PySide6
+        run: python -m pip install PySide6-Essentials==6.12.1
+
       - name: Lint
-        run: python -m ruff check wifi_analyzer tests wifi_analyzer_app.py
+        run: python -m ruff check wifi_analyzer tests tools wifi_analyzer_app.py
 
       - name: Format check
-        run: python -m ruff format --check wifi_analyzer tests wifi_analyzer_app.py
+        run: python -m ruff format --check wifi_analyzer tests tools wifi_analyzer_app.py
 
+      - name: Icon matches its generator
+        run: python tools/make_icon.py --check
+
+      # Offscreen Qt on Windows needs a font directory; there is no display on the runner.
       - name: Unit tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+          QT_QPA_FONTDIR: C:\Windows\Fonts
         run: python -B -m unittest discover -s tests
 
       - name: Install PyInstaller
         run: python -m pip install pyinstaller==6.22.3
 
+      # No --collect-all: PyInstaller's PySide6 hooks pick up the plug-ins the imported
+      # modules need (platforms, styles, imageformats). Unused Qt modules are excluded to
+      # keep the exe small.
       - name: Build one-file windowed exe
-        run: python -m PyInstaller --onefile --windowed --name WiFiAnalyzer wifi_analyzer_app.py
+        run: >-
+          python -m PyInstaller --onefile --windowed --name WiFiAnalyzer
+          --icon wifi_analyzer/assets/app.ico
+          --add-data "wifi_analyzer/assets/app.ico;wifi_analyzer/assets"
+          --exclude-module PySide6.QtNetwork
+          --exclude-module PySide6.QtQml
+          --exclude-module PySide6.QtQuick
+          --exclude-module PySide6.QtQuickWidgets
+          --exclude-module PySide6.QtOpenGL
+          --exclude-module PySide6.QtOpenGLWidgets
+          --exclude-module PySide6.QtPdf
+          --exclude-module PySide6.QtSvg
+          --exclude-module PySide6.QtSvgWidgets
+          --exclude-module PySide6.QtSql
+          --exclude-module PySide6.QtTest
+          --exclude-module PySide6.QtDBus
+          --exclude-module PySide6.QtDesigner
+          --exclude-module PySide6.QtHelp
+          --exclude-module PySide6.QtMultimedia
+          --exclude-module PySide6.QtWebEngineCore
+          --exclude-module PySide6.QtWebEngineWidgets
+          --exclude-module PySide6.QtWebChannel
+          --exclude-module PySide6.Qt3DCore
+          --exclude-module PySide6.QtCharts
+          --exclude-module PySide6.QtDataVisualization
+          --exclude-module PySide6.QtConcurrent
+          --exclude-module PySide6.QtXml
+          --exclude-module PySide6.QtPrintSupport
+          --exclude-module tkinter
+          wifi_analyzer_app.py
+
+      - name: Exe size
+        shell: pwsh
+        run: |
+          $exe = Get-Item -LiteralPath (Join-Path $PWD 'dist\WiFiAnalyzer.exe')
+          Write-Host ("WiFiAnalyzer.exe is {0:N1} MB ({1} bytes)" -f ($exe.Length / 1MB), $exe.Length)
 
       - name: Self-test the built exe
         shell: pwsh
@@ -51,8 +101,28 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "Self-test exited with code $($p.ExitCode)" }
           if (-not (Test-Path $report)) { throw 'Self-test wrote no report' }
 
+      # Native platform, not offscreen: this shows how the window looks with the real
+      # Windows style. info.txt in the folder records the Qt style and platform that were used.
+      - name: Take native Windows screenshots
+        shell: pwsh
+        run: |
+          $exe = Join-Path $PWD 'dist\WiFiAnalyzer.exe'
+          $shots = Join-Path $env:RUNNER_TEMP 'screenshots'
+          $p = Start-Process -FilePath $exe -ArgumentList '--screenshots', $shots -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Screenshots exited with code $($p.ExitCode)" }
+          $png = @(Get-ChildItem -LiteralPath $shots -Filter *.png)
+          if ($png.Count -ne 6) { throw "Expected 6 screenshots, found $($png.Count)" }
+          Get-Content -LiteralPath (Join-Path $shots 'info.txt')
+          Copy-Item -LiteralPath $shots -Destination (Join-Path $PWD 'screenshots') -Recurse
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: WiFiAnalyzer
           path: dist/WiFiAnalyzer.exe
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: screenshots
+          path: screenshots
           if-no-files-found: error
