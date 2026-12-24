@@ -633,6 +633,33 @@ class FileTests(TabCase):
             img = QImage(str(png))
             self.assertEqual(img.pixelColor(img.width() - 3, 3).name(), "#ffffff")
 
+    def export_ok(self, tab, name):
+        with tempfile.TemporaryDirectory(prefix="wf-survey-20-") as d:
+            png = Path(d) / name
+            self.assertTrue(tab.export_png(png), tab.message.text())
+            self.assertFalse(QImage(str(png)).isNull())
+        self.assertNotIn("not saved", tab.message.text())
+
+    def test_points_but_no_scale_exports_the_plan_without_a_heatmap(self):
+        survey = syn.demo_survey()
+        survey.scale = sm.Scale(None, survey.scale.unit)  # no grid is ever built without a scale
+        tab = self.make(survey=survey)
+        self.assertIsNone(tab.view.grid)
+        self.assertFalse(tab.view.grid_expected())
+        self.export_ok(tab, "noscale.png")
+
+    def test_a_layer_with_no_data_still_exports(self):
+        tab = self.make(survey=syn.demo_survey())
+        tab.view.set_spec(hm.LayerSpec(hm.NETWORK, "No such network"))  # matches nothing
+        self.assertTrue(tab.view.grid_expected())
+        self.assertIsNotNone(tab.view.grid)  # a grid of cells that are not heard
+        self.export_ok(tab, "nodata.png")
+
+    def test_a_survey_with_no_points_still_exports(self):
+        tab = self.make(survey=sm.blank_survey())
+        self.assertFalse(tab.view.grid_expected())
+        self.export_ok(tab, "nopoints.png")
+
 
 class PlanLoadTests(unittest.TestCase):
     def test_png_jpg_bmp_are_loaded_and_kept_as_png(self):
@@ -846,17 +873,70 @@ class BigSurveyTests(TabCase):
         self.assertIsNotNone(tab.view.grid)
         self.assertIn("Saved big.png", tab.message.text())
 
+    def held_calculation(self):
+        """A heatmap worker that never finishes by itself: it waits until it is told to stop.
+        Whether the real worker beats a stop depends on the machine, so it is held here."""
+        from unittest import mock
+
+        stopped = threading.Event()
+
+        def held(*args, cancel=None, **kw):
+            end = time.monotonic() + 30
+            while time.monotonic() < end:
+                if cancel():
+                    stopped.set()
+                    raise hm.Cancelled
+                time.sleep(0.005)
+            raise AssertionError("never told to stop")
+
+        patcher = mock.patch.object(hm, "compute_grid", held)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return stopped
+
     def test_export_is_not_written_when_the_calculation_is_stopped(self):
-        tab = self.make()
-        tab.set_survey(dense_survey(2500))
         from PySide6.QtCore import QTimer
 
-        QTimer.singleShot(50, tab.view.cancel_compute)
+        stopped = self.held_calculation()
+        tab = self.make()
+        tab.set_survey(dense_survey(2500))
+        self.assertTrue(tab.view.working)
+        QTimer.singleShot(0, tab.view.cancel_compute)  # the stop comes while export waits
+        with tempfile.TemporaryDirectory(prefix="wf-survey-15-") as d:
+            png = Path(d) / "big.png"
+            self.assertFalse(tab.export_png(png))
+            self.assertFalse(png.exists())
+        self.assertTrue(stopped.wait(10))
+        self.assertIn("not saved", tab.message.text())
+
+    def test_export_is_not_written_when_the_calculation_was_stopped_before_it(self):
+        stopped = self.held_calculation()
+        tab = self.make()
+        tab.set_survey(dense_survey(2500))
+        tab.view.cancel_compute()
+        self.assertTrue(stopped.wait(10))
+        self.assertFalse(tab.view.working)
+        self.assertIsNone(tab.view.grid)  # no map: a picture would be an empty plan
         with tempfile.TemporaryDirectory(prefix="wf-survey-15-") as d:
             png = Path(d) / "big.png"
             self.assertFalse(tab.export_png(png))
             self.assertFalse(png.exists())
         self.assertIn("not saved", tab.message.text())
+
+    def test_export_after_the_calculation_finished_first_is_written(self):
+        tab = self.make()
+        tab.set_survey(dense_survey(900))
+        end = time.monotonic() + 60
+        while tab.view.working and time.monotonic() < end:
+            tab.view.poll()
+            APP.processEvents()
+            time.sleep(0.01)
+        tab.view.cancel_compute()  # a stop after the end changes nothing
+        self.assertIsNotNone(tab.view.grid)
+        with tempfile.TemporaryDirectory(prefix="wf-survey-15-") as d:
+            png = Path(d) / "big.png"
+            self.assertTrue(tab.export_png(png))
+            self.assertTrue(png.exists())
 
     def test_a_failed_calculation_is_shown_not_swallowed(self):
         from unittest import mock

@@ -664,6 +664,13 @@ class SurveyView(QWidget):
         self._poll_timer.start()
         self.update()
 
+    def grid_expected(self) -> bool:
+        """True if refresh() builds a heatmap grid for what is on show: it needs a scale and at
+        least one point, and the difference map has none. A layer with no data or a filter that
+        matches nothing still gets a grid (of cells that are not heard)."""
+        s = self.survey
+        return self.diff_kind is None and bool(s.scale.px_per_m) and bool(s.points)
+
     def refresh_now(self) -> None:
         """Like refresh() but always on this thread (for exports); may take a while."""
         self.cancel_compute()
