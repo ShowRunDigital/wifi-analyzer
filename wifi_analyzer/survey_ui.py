@@ -1311,6 +1311,12 @@ class SurveyTab(QWidget):
                 if not self.message.text().startswith("The heatmap could not"):
                     self.say("The picture was not saved: the heatmap calculation was stopped.")
                 return False
+        if self.view.diff_kind is None and self.view.grid is None and self.survey.points:
+            # stopped or failed earlier: a picture now would show the plan with no heatmap
+            # (no points means there is nothing to calculate, so no grid is right)
+            if not self.message.text().startswith("The heatmap could not"):
+                self.say("The picture was not saved: the heatmap calculation was stopped.")
+            return False
         image = self.view.render_export()
         if not image.save(str(path), "PNG"):
             self.prompts.error(self, "Export heatmap", "Could not write the picture.")
