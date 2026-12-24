@@ -90,19 +90,17 @@ class Column:
 
 
 COLUMNS: list[Column] = [
-    Column("ssid", "Network", 200, lambda r: r.ssid.lower(), lambda r: r.ssid),
-    Column("rssi", "Signal (dBm)", 160, lambda r: r.rssi_dbm, lambda r: str(r.rssi_dbm), True),
-    Column("channel", "Channel", 80, lambda r: r.channel, lambda r: _s(r.channel), True),
-    Column("band", "Band", 80, lambda r: r.band, lambda r: r.band),
+    Column("ssid", "Network", 160, lambda r: r.ssid.lower(), lambda r: r.ssid),
+    Column("rssi", "Signal (dBm)", 144, lambda r: r.rssi_dbm, lambda r: str(r.rssi_dbm), True),
+    Column("channel", "Channel", 72, lambda r: r.channel, lambda r: _s(r.channel), True),
+    Column("band", "Band", 72, lambda r: r.band, lambda r: r.band),
+    Column("width", "Width (MHz)", 96, lambda r: r.width_mhz, lambda r: r.width_label or "-", True),
+    Column("bssid", "BSSID", 136, lambda r: r.bssid, lambda r: r.bssid),
+    Column("sta", "Stations", 72, lambda r: r.station_count, lambda r: _s(r.station_count), True),
     Column(
-        "width", "Width (MHz)", 104, lambda r: r.width_mhz, lambda r: r.width_label or "-", True
+        "util", "Util %", 64, lambda r: r.utilisation_pct, lambda r: _s(r.utilisation_pct), True
     ),
-    Column("bssid", "BSSID", 144, lambda r: r.bssid, lambda r: r.bssid),
-    Column("sta", "Stations", 80, lambda r: r.station_count, lambda r: _s(r.station_count), True),
-    Column(
-        "util", "Util %", 72, lambda r: r.utilisation_pct, lambda r: _s(r.utilisation_pct), True
-    ),
-    Column("phy", "PHY", 120, lambda r: r.phy_type, lambda r: r.phy_type),
+    Column("phy", "PHY", 112, lambda r: r.phy_type, lambda r: r.phy_type),
 ]
 RSSI_COL = 1
 
