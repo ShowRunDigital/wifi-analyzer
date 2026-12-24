@@ -2,6 +2,7 @@
 
 import json
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -288,6 +289,85 @@ class StaleTests(CompareCase):
         tab.begin_scale()  # scale setting needs the plain map: it leaves the difference
         self.assertEqual(tab.view.mode, "scale")
         self.assertIsNone(tab.view.diff_kind)
+
+
+class HeldWorkerTests(CompareCase):
+    """A result that arrives late, for a survey that has since changed, is never shown."""
+
+    def hold_first_run(self):
+        """Make the first comparison finish its work, then wait for `release` before it reports."""
+        release = threading.Event()
+        real = sc.compare
+        calls = []
+
+        def compare(*args, **kwargs):
+            n = len(calls)
+            calls.append(n)
+            kwargs["cancel"] = None  # this run computes to the end even though it is stale
+            got = real(*args, **kwargs)
+            if n == 0:
+                self.assertTrue(release.wait(SAFETY_S))
+            return got
+
+        patcher = mock.patch.object(sc, "compare", compare)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(release.set)
+        return release
+
+    def wait_queued(self, tab, count):
+        """Wait until the worker has put `count` results in its queue (no result is taken)."""
+        end = time.monotonic() + SAFETY_S
+        while tab._compare_runner._results.qsize() < count:
+            self.assertLess(time.monotonic(), end, "the worker did not report")
+            time.sleep(0.002)
+
+    def test_a_result_for_the_survey_before_an_edit_is_never_shown(self):
+        tab = self.make()
+        release = self.hold_first_run()
+        tab.compare_with_file(self.other_file())  # run 1: held after its work
+        first_gen = tab._compare_runner.generation
+        tab.survey.add_point(sm.Point(60.0, 60.0, 1.0, ()))
+        tab.results.survey_changed()
+        tab._compare_debounce.stop()
+        tab._start_compare()  # run 2, for the edited survey; it is not held
+        self.assertGreater(tab._compare_runner.generation, first_gen)
+        self.wait_queued(tab, 1)  # run 2 is done, run 1 is still held
+        release.set()
+        self.wait_queued(tab, 2)  # the stale result is now queued after the good one
+        tab.poll_compare()
+        self.assertIsNotNone(tab.comparison)
+        self.assertEqual(tab.comparison.token, tab.compare_token())
+        self.assertEqual(len(tab.comparison.after.points), len(tab.survey.points))
+        self.assertIs(tab.view.comparison, tab.comparison)
+
+    def test_a_result_for_the_file_before_a_second_file_is_never_shown(self):
+        tab = self.make()
+        release = self.hold_first_run()
+        tab.compare_with_file(self.other_file())  # run 1: held after its work
+        tab.set_survey(syn.demo_survey())  # opening another survey drops the comparison
+        self.assertIsNone(tab.other)
+        smaller = syn.demo_survey_after()
+        smaller.points = smaller.points[:20]
+        self.assertTrue(tab.compare_with_file(self.other_file(smaller, "second.wfsurvey")))
+        self.wait_queued(tab, 1)  # run 2 is done; run 1 is still held
+        release.set()
+        self.wait_queued(tab, 2)
+        tab.poll_compare()
+        self.assertIsNotNone(tab.comparison)
+        self.assertEqual(len(tab.comparison.before.points), 20)  # the second file, not the first
+        self.assertEqual(tab.comparison.token, tab.compare_token())
+
+    def test_a_result_that_arrives_after_the_other_survey_was_cleared_is_dropped(self):
+        tab = self.make()
+        release = self.hold_first_run()
+        tab.compare_with_file(self.other_file())
+        tab.clear_comparison()
+        release.set()
+        self.wait_queued(tab, 1)
+        tab.poll_compare()
+        self.assertIsNone(tab.comparison)
+        self.assertIsNone(tab.view.comparison)
 
 
 class ResultsPageTests(CompareCase):
