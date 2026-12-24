@@ -96,7 +96,9 @@ class ListBoundsTests(unittest.TestCase):
         ies = syn.bss_load_ie(5, 100)
         # offset 358: the two trailing bytes of the entry are 00 00 (an empty element 0), so
         # without the minimum the BSS Load element after them would be found.
-        inside = one(syn.SynthBss(ies=ies, ie_offset=S.ENTRY_SIZE - 2)).records[0]
+        inside = one(
+            syn.SynthBss(ies=ies, ie_offset=S.ENTRY_SIZE - 2, ie_size=len(ies) + 2)
+        ).records[0]
         self.assertIsNone(inside.station_count)
         at_min = one(syn.SynthBss(ies=ies, ie_offset=S.ENTRY_SIZE)).records[0]
         self.assertEqual(at_min.station_count, 5)
