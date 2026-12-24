@@ -17,9 +17,15 @@ one place to change it (AP_NAME_OVERRIDES maps a BSSID to an AP name and wins ov
 heuristic). The one-AP and one-SSID layers still work on single BSSIDs and SSIDs as heard.
 
 The grid is coarse on purpose (at most MAX_CELLS cells, whose size depends only on the plan
-size, never on the number of points); the picture is drawn smoothed. Points are bucketed so
-each cell only looks at nearby points. A cell that holds exactly one measured point shows that
-point's own value.
+size, never on the number of points). Points are bucketed so each cell only looks at nearby
+points.
+
+A measured point is never shown better than it measured. A cell that holds measured points
+(on its area, edges included) shows the WORST of their own values instead of the interpolated
+value at its centre, whatever the plan size, scale or radius: a cell holding a passing and a
+failing point shows the failing one. "Worse" is per layer (worse()): a lower dBm, fewer APs at
+or above the level, or more co-channel overlap. The picture is drawn cell by cell without
+smoothing (survey_view), so a cell's colour is never blended with a neighbour's.
 """
 
 from __future__ import annotations
@@ -27,7 +33,7 @@ from __future__ import annotations
 import bisect
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .survey_model import NOT_HEARD_DBM, Point, Reading
 
@@ -158,6 +164,23 @@ def point_value(spec: LayerSpec, point: Point) -> float:
     raise ValueError(f"unknown layer {spec.kind!r}")
 
 
+def higher_is_better(spec: LayerSpec) -> bool:
+    """Which way is better on this layer: more co-channel overlap is worse, more of anything
+    else (signal, APs at or above the level) is better."""
+    return spec.kind != OVERLAP
+
+
+def worse(spec: LayerSpec, a: float, b: float) -> float:
+    """The worse of two values on this layer."""
+    return min(a, b) if higher_is_better(spec) else max(a, b)
+
+
+def cell_rule(spec: LayerSpec) -> str:
+    """How a cell holding several measured points is shown, in words (legend, README)."""
+    worst = {AP_COUNT: "fewest APs", OVERLAP: "most overlap"}.get(spec.kind, "weakest")
+    return f"A cell with several measured points shows the {worst} of them"
+
+
 def failing(spec: LayerSpec, value: float) -> bool:
     """True where a signal layer is below the pass level. Count layers have no pass mark."""
     return LAYERS[spec.kind].signal and value < spec.level_dbm
@@ -270,6 +293,15 @@ def estimate_work(plan_w: int, plan_h: int, n_points: int, radius_px: float) -> 
     return cells * n_points * share
 
 
+def cell_index(x: float, y: float, cell: int, cols: int, rows: int) -> int | None:
+    """The cell that holds plan position (x, y), or None outside the grid. A position on the
+    grid's far edge (a point at x = plan width is valid) belongs to the last cell."""
+    if not (0 <= x <= cols * cell and 0 <= y <= rows * cell):
+        return None
+    c, r = min(int(x // cell), cols - 1), min(int(y // cell), rows - 1)
+    return r * cols + c
+
+
 @dataclass(frozen=True)
 class HeatGrid:
     cols: int
@@ -278,12 +310,10 @@ class HeatGrid:
     values: list[float | None]  # row-major; None: nothing measured within the radius
     nearest_px: list[float | None]
     radius_px: float
+    held: dict[int, int] = field(default_factory=dict)  # cell -> measured points in it
 
     def index_at(self, x: float, y: float) -> int | None:
-        c, r = int(x // self.cell_px), int(y // self.cell_px)
-        if x < 0 or y < 0 or c >= self.cols or r >= self.rows:
-            return None
-        return r * self.cols + c
+        return cell_index(x, y, self.cell_px, self.cols, self.rows)
 
     def value_at(self, x: float, y: float) -> float | None:
         i = self.index_at(x, y)
@@ -359,13 +389,16 @@ def compute_grid(
             elif den > 0.0:
                 values[r * cols + c] = num / den
                 nearest[r * cols + c] = math.sqrt(best)
-    # A cell that holds exactly one measured point shows that point's own value, so a
-    # measured point is never blended away by the cell centre being a little off to one side.
-    held: dict[int, list[float]] = {}
+    # A cell that holds measured points shows the worst of their own values, so no measured
+    # point is ever shown better than it measured: not by the centre being off to one side,
+    # not by a passing point sharing the cell. A point outside the grid holds no cell.
+    held: dict[int, int] = {}
     for sx, sy, v in samples:
-        c, r = min(int(sx // cell), cols - 1), min(int(sy // cell), rows - 1)
-        held.setdefault(r * cols + c, []).append(v)
-    for index, vs in held.items():
-        if len(vs) == 1:
-            values[index], nearest[index] = vs[0], 0.0
-    return HeatGrid(cols, rows, cell, values, nearest, radius_px)
+        index = cell_index(sx, sy, cell, cols, rows)
+        if index is None:
+            continue
+        old = values[index] if index in held else None
+        values[index] = v if old is None else worse(spec, old, v)
+        nearest[index] = 0.0
+        held[index] = held.get(index, 0) + 1
+    return HeatGrid(cols, rows, cell, values, nearest, radius_px, held)

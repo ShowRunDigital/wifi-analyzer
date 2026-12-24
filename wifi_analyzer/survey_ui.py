@@ -14,7 +14,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt, QTimer
+from PySide6.QtCore import QBuffer, QByteArray, QEventLoop, QIODevice, Qt, QTimer
 from PySide6.QtGui import QImage, QImageReader, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QComboBox,
@@ -325,6 +325,7 @@ class SurveyTab(QWidget):
         self.view.point_clicked.connect(self.select_point)
         self.view.hovered.connect(self._on_hover)
         self.view.working_changed.connect(self._on_working)
+        self.view.failed.connect(self._on_heat_failed)
         col.addWidget(self.view, 1)
         self.legend = LegendWidget(self.view)
         col.addWidget(self.legend)
@@ -469,6 +470,9 @@ class SurveyTab(QWidget):
             )
         elif self.message.text().startswith("Calculating"):
             self._show_default_hint()
+
+    def _on_heat_failed(self, text: str) -> None:
+        self.say(text + " The points are kept; change the layer or radius to try again.")
 
     def _on_hover(self, pos: object) -> None:
         if pos is None:
@@ -768,12 +772,44 @@ class SurveyTab(QWidget):
             self.export_png(path)
 
     def export_png(self, path: Path | str) -> bool:
+        """Save the heatmap picture. If the map is still being calculated, wait for it with
+        the window still working (and say so); False if it was stopped or failed meanwhile."""
+        if self.view.working:
+            self.btn_png.setEnabled(False)  # one export at a time while it waits
+            try:
+                done = self._wait_for_heatmap(Path(path).name)
+            finally:
+                self.btn_png.setEnabled(True)
+            if not done:
+                if not self.message.text().startswith("The heatmap could not"):
+                    self.say("The picture was not saved: the heatmap calculation was stopped.")
+                return False
         image = self.view.render_export()
         if not image.save(str(path), "PNG"):
             self.prompts.error(self, "Export heatmap", "Could not write the picture.")
             return False
         self.say(f"Saved {Path(path).name}")
         return True
+
+    def _wait_for_heatmap(self, name: str) -> bool:
+        """Run the event loop until the calculation in progress ends. True if a map is ready."""
+        loop = QEventLoop()
+
+        def changed(working: bool) -> None:
+            if not working:
+                loop.quit()
+
+        self.view.working_changed.connect(changed)
+        try:
+            while self.view.working:
+                self.say(
+                    f"{name} will be saved when the heatmap calculation for "
+                    f"{len(self.survey.points)} points finishes. The window keeps working."
+                )
+                loop.exec()
+        finally:
+            self.view.working_changed.disconnect(changed)
+        return self.view.grid is not None
 
     def on_export_csv(self) -> None:
         path = self.prompts.save_csv(self, "survey-points.csv")

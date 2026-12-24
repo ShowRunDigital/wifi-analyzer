@@ -10,6 +10,11 @@ pass level carry a diagonal hatch, unpainted areas stay paper-coloured with a da
 each measured point is a ring whose fill repeats its own band (hollow when the layer is not
 heard there). Nothing is painted farther than the radius from a point: the picture is clipped
 to the circles around the points.
+
+A measured point is never shown better than it measured (see heatmap.py): its cell shows the
+worst value it holds, the grid is drawn cell by cell with no smoothing (so a failing cell is
+never blended with a passing neighbour), and the rings are drawn best first, worst last, so
+where rings overlap the worse one is on top.
 """
 
 from __future__ import annotations
@@ -154,6 +159,49 @@ class SceneStyle:
         self.accent = accent
 
 
+def heat_layers(
+    vp: Viewport,
+    plan: QRectF,
+    grid: hm.HeatGrid,
+    heat: tuple[QImage, QImage | None],
+    coverage: QImage | None,
+    size: QSize,
+) -> tuple[QImage, QImage | None]:
+    """The colour image and the failing-area mask in screen space, each kept only inside the
+    radius circles. The grid images are scaled WITHOUT smoothing: every screen pixel shows
+    exactly one cell, so a failing cell is never blended into a passing-looking colour. Only
+    the radius mask (an alpha edge, no colour) is drawn smoothed."""
+    extent = QRectF(0, 0, grid.cols * grid.cell_px, grid.rows * grid.cell_px)
+
+    def masked(image: QImage) -> QImage:
+        layer = QImage(size, QImage.Format.Format_ARGB32_Premultiplied)
+        layer.fill(Qt.GlobalColor.transparent)
+        lp = QPainter(layer)
+        lp.translate(vp.ox, vp.oy)
+        lp.scale(vp.zoom, vp.zoom)
+        lp.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+        lp.setClipRect(plan)
+        lp.drawImage(extent, image)
+        if coverage is not None:
+            lp.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            lp.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+            lp.drawImage(plan, coverage)
+        lp.end()
+        return layer
+
+    return masked(heat[0]), None if heat[1] is None else masked(heat[1])
+
+
+def _ring_order(spec: hm.LayerSpec, values: list[float], n: int) -> list[int]:
+    """Point indices in painting order: best value first, worst last, so where rings overlap
+    the worse one is on top and a strong ring never hides a dead point. Points whose value is
+    not known yet keep their order."""
+    if len(values) < n:
+        return list(range(n))
+    sign = 1.0 if hm.higher_is_better(spec) else -1.0
+    return sorted(range(n), key=lambda i: (-sign * values[i], i))
+
+
 def nice_length(max_metres: float) -> float:
     """The largest 1-2-5 length not above max_metres."""
     if max_metres <= 0:
@@ -212,38 +260,22 @@ def paint_scene(
     if heat is not None and grid is not None:
         if coverage is None:
             coverage = coverage_mask(survey)
-        extent = QRectF(0, 0, grid.cols * grid.cell_px, grid.rows * grid.cell_px)
-
-        def masked(image: QImage) -> QImage:
-            """`image` drawn over the plan in screen space, kept only inside the radius circles."""
-            layer = QImage(size, QImage.Format.Format_ARGB32_Premultiplied)
-            layer.fill(Qt.GlobalColor.transparent)
-            lp = QPainter(layer)
-            lp.translate(vp.ox, vp.oy)
-            lp.scale(vp.zoom, vp.zoom)
-            lp.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-            lp.setClipRect(plan)
-            lp.drawImage(extent, image)
-            if coverage is not None:
-                lp.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
-                lp.drawImage(plan, coverage)
-            lp.end()
-            return layer
-
-        p.drawImage(0, 0, masked(heat[0]))
-        if heat[1] is not None:
+        colour, fail = heat_layers(vp, plan, grid, heat, coverage, size)
+        p.drawImage(0, 0, colour)
+        if fail is not None:
             # The hatch is kept only where the failing-area mask has alpha.
             hatch = QImage(size, QImage.Format.Format_ARGB32_Premultiplied)
             hatch.fill(Qt.GlobalColor.transparent)
             hp = QPainter(hatch)
             hp.fillRect(hatch.rect(), QBrush(_hatch_tile(style.paper_ink)))
             hp.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
-            hp.drawImage(0, 0, masked(heat[1]))
+            hp.drawImage(0, 0, fail)
             hp.end()
             p.drawImage(0, 0, hatch)
 
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    for i, pt in enumerate(survey.points):
+    for i in _ring_order(spec, values, len(survey.points)):
+        pt = survey.points[i]
         sx, sy = vp.to_screen(pt.x, pt.y)
         known = i < len(values)  # not yet while a big heatmap is being calculated
         hollow = known and hm.LAYERS[spec.kind].signal and values[i] <= sm.NOT_HEARD_DBM
@@ -339,6 +371,10 @@ def paint_legend(
         p.drawRect(box)
         p.setPen(style.ink)
         p.drawText(QPointF(box.left(), box.bottom() + 4 + fm.ascent()), label)
+    p.drawText(
+        QPointF(x0, top + sw_h + 4 + fm.height() + 6 + fm.ascent()),
+        hm.cell_rule(spec) + "; cells are not blended",
+    )
 
     kx = x0 + hm.N_BANDS * sw_w + 24
     ky = y0 + 2
@@ -377,6 +413,7 @@ class SurveyView(QWidget):
     point_clicked = Signal(int)
     hovered = Signal(object)  # (x, y) in plan pixels, or None
     working_changed = Signal(bool)  # a heatmap is being calculated off the UI thread
+    failed = Signal(str)  # a calculation off the UI thread failed; the text is safe to show
 
     def __init__(self, survey: sm.Survey, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -513,14 +550,15 @@ class SurveyView(QWidget):
             self._results.put((gen, spec, values, grid, (self._cov_key_for(snap), mask)))
         except hm.Cancelled:
             pass
-        except Exception:  # the worker must report back; the view then shows no heatmap
-            self._results.put((gen, spec, None, None, None))
+        except Exception as exc:  # the worker must report back; show the type only
+            why = f"The heatmap could not be calculated ({type(exc).__name__})."
+            self._results.put((gen, spec, None, None, None, why))
 
     def poll(self) -> None:
         """Take a finished calculation from the worker (a timer calls this; tests may too)."""
         while True:
             try:
-                gen, spec, values, grid, cover = self._results.get_nowait()
+                gen, spec, values, grid, cover, *error = self._results.get_nowait()
             except queue.Empty:
                 break
             if gen != self._gen:
@@ -532,6 +570,8 @@ class SurveyView(QWidget):
             self._heat = heat_images(grid, spec, self.dark_paper()) if grid is not None else None
             self._set_working(False)
             self.update()
+            if error:
+                self.failed.emit(error[0])
         if not self.working:
             self._poll_timer.stop()
 
@@ -576,7 +616,12 @@ class SurveyView(QWidget):
             return "calculating the heatmap..."
         if self.grid is None:
             return ""
-        return hm.format_value(self.spec, self.grid.value_at(x, y))
+        text = hm.format_value(self.spec, self.grid.value_at(x, y))
+        i = self.grid.index_at(x, y)
+        n = 0 if i is None else self.grid.held.get(i, 0)
+        if n > 1:
+            text += f" (the worst of {n} measured points in this cell)"
+        return text
 
     # ------------------------------------------------------------------- viewport
     def fit(self) -> None:
@@ -724,7 +769,7 @@ class SurveyView(QWidget):
     def render_export(self) -> QImage:
         """The heatmap as a picture on white paper, with the legend underneath."""
         s = self.survey
-        if self.working:  # an export is asked for now: finish the calculation here, exactly
+        if self.working:  # callers should wait (the Survey tab does); else finish it here
             self.refresh_now()
         longest = max(s.plan.width, s.plan.height)
         f = min(1.0, 2400 / longest)
@@ -740,8 +785,9 @@ class SurveyView(QWidget):
         vp.zoom, vp.ox, vp.oy = f, 0.0, 0.0
         p = QPainter(img)
         paint_scene(
-            p, vp, s, self.plan_image, heat, grid, self.spec, self.values, style, QSize(w, h)
-        )
+            p, vp, s, self.plan_image, heat, grid, self.spec, self.values, style, QSize(w, h),
+            coverage=self._coverage() if grid is not None else None,
+        )  # fmt: skip
         paint_legend(p, QRectF(0, h, img.width(), legend_h), self.spec, s, style)
         p.end()
         return img

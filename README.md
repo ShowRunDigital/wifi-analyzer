@@ -143,7 +143,15 @@ Licences: PySide6 and Qt are used under the GPL-3.0, like this project. See
   measured points within the radius of each cell centre. Midway between two points 10 m
   apart at -40 and -80 dBm the value is -60 dBm. A cell with no point within the radius is
   not painted, and the painted edge fades over its last quarter. Values come from a grid of
-  at most 12,000 cells drawn smoothed; 300 points redraw in well under a second here.
+  at most 12,000 cells, drawn cell by cell without smoothing (so a cell's colour is never
+  blended with its neighbour's); 300 points redraw in well under a second here.
+- **A measured point is never shown better than it measured**, on any layer, at any plan
+  size or scale: a cell that holds measured points shows the worst of their own values, not
+  the interpolated value at its centre. So a cell with a passing and a failing point shows
+  the failing one (hatched), and the readout says it is the worst of several points. Worst
+  means the weakest signal, the fewest APs at or above the level, or the most co-channel
+  overlap. Where point rings overlap, the worse ring is drawn on top. The legend says this.
+  Tests check it on random plans through the values and the rendered pixels.
 - **Not heard is a value**: where a chosen network or AP is not heard at a point, that
   point counts as -100 dBm and the readout says "not heard". It is not missing data.
 - **Defaults are this project's choices, not standards**: pass level -67 dBm, radius 8 m,
@@ -162,11 +170,12 @@ Licences: PySide6 and Qt are used under the GPL-3.0, like this project. See
   points, whatever the grid cell size.
 - **The map never changes because of how many points there are.** Every cell uses every
   measured point within the radius; nothing is averaged, thinned or skipped, and the grid
-  cell size depends only on the plan size. A cell that holds exactly one measured point
-  shows that point's own value. A big survey is therefore slow to calculate (5000 points
-  took about 4 s here), so above a work estimate it is calculated on a worker thread: the
-  window stays usable and shows "Calculating the heatmap...". The radius mask used for
-  clipping is built once and cached until the points, radius or scale change.
+  cell size depends only on the plan size. A big survey is therefore slow to calculate
+  (5000 points took about 4 s here), so above a work estimate it is calculated on a worker
+  thread: the window stays usable and shows "Calculating the heatmap...". Exporting the PNG
+  meanwhile waits for the calculation (the window keeps working and says so) and then saves.
+  If the calculation fails, the message line says so. The radius mask used for clipping is
+  built once and cached until the points, radius or scale change.
 - **Survey file** (`.wfsurvey`): versioned JSON with the floor plan embedded as PNG. Opening
   treats the file as untrusted: size limits, strict types, finite numbers, no unknown
   fields, nothing is ever executed. A file saved by a newer version is refused with a

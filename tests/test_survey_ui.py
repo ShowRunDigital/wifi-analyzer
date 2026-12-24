@@ -773,6 +773,76 @@ class BigSurveyTests(TabCase):
         self.assertFalse(tab.view.working)
         self.assertIsNotNone(tab.view.grid)
 
+    def test_export_during_a_calculation_keeps_the_window_responsive_and_says_so(self):
+        from PySide6.QtCore import QTimer
+
+        # Isolation: earlier tests' cancelled heatmap workers finish their current row, and
+        # their windows still have deletes and repaints queued. Let all of that happen now,
+        # so none of it is timed here as if the export had blocked the window.
+        for t in threading.enumerate():
+            if t is not threading.current_thread() and "_compute" in t.name:
+                t.join(30)
+        tab = self.make()
+        APP.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        APP.processEvents()
+        tab.set_survey(dense_survey(2500))
+        self.assertTrue(tab.view.working)
+        ticks, said = [], set()
+
+        def tick():
+            ticks.append(time.perf_counter())
+            said.add(tab.message.text())
+
+        timer = QTimer()
+        timer.setInterval(20)
+        timer.timeout.connect(tick)
+        timer.start()
+        t0 = time.perf_counter()
+        with tempfile.TemporaryDirectory(prefix="wf-survey-15-") as d:
+            png = Path(d) / "big.png"
+            self.assertTrue(tab.export_png(png))
+            self.assertFalse(QImage(str(png)).isNull())
+        t1 = time.perf_counter()
+        timer.stop()
+        self.assertGreater(t1 - t0, 0.3)  # the calculation really was still running
+        gaps = [b - a for a, b in zip([t0, *ticks], [*ticks, t1], strict=True)]
+        self.assertLess(max(gaps), 0.75, f"the UI thread was blocked for {max(gaps):.2f} s")
+        self.assertTrue(any("saved when the heatmap" in s for s in said), said)
+        self.assertIsNotNone(tab.view.grid)
+        self.assertIn("Saved big.png", tab.message.text())
+
+    def test_export_is_not_written_when_the_calculation_is_stopped(self):
+        tab = self.make()
+        tab.set_survey(dense_survey(2500))
+        from PySide6.QtCore import QTimer
+
+        QTimer.singleShot(50, tab.view.cancel_compute)
+        with tempfile.TemporaryDirectory(prefix="wf-survey-15-") as d:
+            png = Path(d) / "big.png"
+            self.assertFalse(tab.export_png(png))
+            self.assertFalse(png.exists())
+        self.assertIn("not saved", tab.message.text())
+
+    def test_a_failed_calculation_is_shown_not_swallowed(self):
+        from unittest import mock
+
+        def broken(*args, **kw):
+            raise ValueError("secret detail /path/to/x")
+
+        tab = self.make()
+        with mock.patch.object(hm, "compute_grid", broken):
+            tab.set_survey(dense_survey(900))
+            end = time.monotonic() + 10
+            while tab.view.working and time.monotonic() < end:
+                tab.view.poll()
+                time.sleep(0.02)
+        self.assertFalse(tab.view.working)
+        self.assertIsNone(tab.view.grid)
+        text = tab.message.text()
+        self.assertIn("could not be calculated", text)
+        self.assertIn("ValueError", text)
+        self.assertNotIn("secret detail", text)  # the type only, as for scan errors
+
 
 class CoverageCacheTests(TabCase):
     def test_the_clip_path_is_built_once_until_something_changes(self):
