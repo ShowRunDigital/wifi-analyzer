@@ -40,8 +40,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="wifi_analyzer",
         description=(
-            "Windows Wi-Fi analyzer: nearby networks, channel overlap and connection "
-            "history. Read-only: it never connects, disconnects or changes profiles."
+            "Windows Wi-Fi analyzer: nearby networks, channel overlap, connection history and "
+            "a walk survey with heatmaps. Read-only: it never connects, disconnects or "
+            "changes profiles."
         ),
     )
     p.add_argument(
@@ -51,8 +52,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--self-test",
         action="store_true",
         help=(
-            "check parsing, export, monitoring and that the main window builds (it is not "
-            "shown), on synthetic data; exit 0 or 1"
+            "check parsing, export, monitoring, heatmaps, the survey file and that the main "
+            "window builds (it is not shown), on synthetic data; exit 0 or 1"
         ),
     )
     p.add_argument(

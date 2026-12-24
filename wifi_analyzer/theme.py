@@ -176,4 +176,9 @@ def _palette(
         (role.Mid, mix(QColor(text), QColor(window), 0.25).name()),
     ):
         p.setColor(r, QColor(c))
+    # Disabled controls: without these the style reuses the enabled text colours, so a
+    # disabled button looks enabled in the dark palette.
+    faded = mix(QColor(text), QColor(window), 0.4)
+    for r in (role.WindowText, role.Text, role.ButtonText):
+        p.setColor(QPalette.ColorGroup.Disabled, r, faded)
     return p

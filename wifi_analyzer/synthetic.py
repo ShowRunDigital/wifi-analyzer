@@ -9,10 +9,12 @@ from __future__ import annotations
 import math
 import struct
 import time
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from . import parse
+from . import parse, survey_measure
+from . import survey_model as sm
 from . import wlan_structs as S
 from .monitor import ConnectionSample
 
@@ -45,6 +47,7 @@ class SynthBss:
     ies: bytes = b""
     ie_offset: int | None = None  # override
     ie_size: int | None = None  # override
+    host_timestamp: int = 0  # ullHostTimestamp
     extra: dict = field(default_factory=dict)
 
 
@@ -60,6 +63,7 @@ def _entry_bytes(item: SynthBss, ie_offset: int) -> bytes:
     e.dot11BssType = 1
     e.dot11BssPhyType = item.phy
     e.lRssi = item.rssi
+    e.ullHostTimestamp = item.host_timestamp
     e.uLinkQuality = item.quality
     e.ulChCenterFrequency = item.freq_khz
     e.ulIeOffset = item.ie_offset if item.ie_offset is not None else ie_offset
@@ -180,6 +184,10 @@ class DemoSource:
         res = parse.parse_bss_list(build_bss_list(items))
         return parse.ScanResult(res.records, "Demo data (synthetic)", res.truncated)
 
+    def scan_at(self, x_m: float, y_m: float) -> parse.ScanResult:
+        """A scan as if standing at (x_m, y_m) on the demo floor plan (see demo_scan_at)."""
+        return demo_scan_at(x_m, y_m, self._clock())
+
     def connection(self) -> ConnectionSample:
         n = self._tick
         self._tick += 1
@@ -201,3 +209,130 @@ class DemoSource:
             rx_kbps=866000 - 3000 * (n % 7),
             tx_kbps=720000 - 2000 * (n % 5),
         )
+
+
+# ------------------------------------------------------------------ demo survey (synthetic)
+DEMO_PLAN_W, DEMO_PLAN_H = 1200, 720  # px; 30 m by 18 m at DEMO_PX_PER_M
+DEMO_PX_PER_M = 40.0
+_FILETIME_OFFSET = survey_measure.FILETIME_EPOCH_OFFSET
+
+# ssid, bssid last byte, centre kHz, signal at 1 m (dBm), x and y in metres
+_SURVEY_APS: list[tuple[bytes, int, int, int, float, float]] = [
+    (b"Corp-Staff", 0x10, 5180000, -44, 5.0, 5.0),
+    (b"Corp-Staff", 0x11, 5180000, -44, 15.0, 14.0),  # same channel as 0x10: shows overlap
+    (b"Corp-Staff", 0x12, 5745000, -44, 25.0, 5.0),
+    (b"Corp-Guest", 0x13, 2437000, -34, 15.0, 3.0),
+    (b"Lab \xe2\x9c\x93", 0x14, 2462000, -44, 27.0, 15.0),
+]
+_WALLS_X = (10.0, 20.0)  # internal walls, metres
+_WALL_LOSS_DB = 6
+_PATH_LOSS_EXPONENT = 2.8
+_NOT_HEARD_BELOW_DBM = -92
+
+
+def _png_chunk(kind: bytes, data: bytes) -> bytes:
+    body = kind + data
+    return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
+
+
+def _png_gray(width: int, height: int, rows: list[bytearray]) -> bytes:
+    raw = b"".join(b"\x00" + bytes(r) for r in rows)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0))
+        + _png_chunk(b"IDAT", zlib.compress(raw, 9))
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def simple_png(width: int, height: int, gray: int = 235) -> bytes:
+    """A plain grey PNG, made without any image library (for tests and the demo)."""
+    return _png_gray(width, height, [bytearray([gray]) * width for _ in range(height)])
+
+
+def demo_plan_png() -> bytes:
+    """A synthetic floor plan: an outer wall and two internal walls with door gaps."""
+    w, h = DEMO_PLAN_W, DEMO_PLAN_H
+    rows = [bytearray([246]) * w for _ in range(h)]
+
+    def box(x0: int, y0: int, x1: int, y1: int, value: int = 70) -> None:
+        for y in range(max(y0, 0), min(y1, h)):
+            rows[y][max(x0, 0) : min(x1, w)] = bytes([value]) * (min(x1, w) - max(x0, 0))
+
+    t = 6
+    box(0, 0, w, t)
+    box(0, h - t, w, h)
+    box(0, 0, t, h)
+    box(w - t, 0, w, h)
+    for x in (400, 800):
+        for y0, y1 in ((0, 180), (240, 470), (530, h)):  # door gaps at 180-240 and 470-530
+            box(x - t // 2, y0, x + t // 2, y1)
+    box(0, 360 - t // 2, 400, 360 + t // 2)
+    box(800, 360 - t // 2, w, 360 + t // 2)
+    return _png_gray(w, h, rows)
+
+
+def _wall_crossings(x0: float, x1: float) -> int:
+    lo, hi = sorted((x0, x1))
+    return sum(1 for wall in _WALLS_X if lo < wall < hi)
+
+
+def demo_scan_at(x_m: float, y_m: float, epoch: float) -> parse.ScanResult:
+    """Synthetic scan for a spot on the demo plan: log-distance loss plus a loss per wall."""
+    items = []
+    stamp = int(epoch * 1e7) + _FILETIME_OFFSET
+    for i, (ssid, last, khz, ref, ax, ay) in enumerate(_SURVEY_APS):
+        d = max(math.hypot(x_m - ax, y_m - ay), 1.0)
+        rssi = (
+            ref
+            - 10 * _PATH_LOSS_EXPONENT * math.log10(d)
+            - _WALL_LOSS_DB * _wall_crossings(ax, x_m)
+        )
+        rssi = round(rssi + 2 * math.sin(x_m * 1.3 + y_m * 0.7 + i))
+        if rssi < _NOT_HEARD_BELOW_DBM:
+            continue
+        items.append(
+            SynthBss(
+                ssid=ssid,
+                bssid=_BSSID_PREFIX + bytes([last]),
+                phy=8,
+                rssi=rssi,
+                quality=max(0, min(100, 2 * (rssi + 100))),
+                freq_khz=khz,
+                host_timestamp=stamp,
+            )
+        )
+    res = parse.parse_bss_list(build_bss_list(items))
+    return parse.ScanResult(res.records, "Demo data (synthetic)", res.truncated)
+
+
+def demo_survey() -> sm.Survey:
+    """A finished synthetic survey on the demo plan, as if someone had walked it."""
+    epoch = 1_750_000_000.0
+    points: list[sm.Point] = []
+    n = 0
+    for row, y in enumerate(range(0, 6)):
+        ym = 1.5 + 3.0 * y
+        xs = [1.5 + 3.0 * x for x in range(10)]
+        for xm in xs if row % 2 == 0 else reversed(xs):
+            if xm >= 21 and ym >= 10.5:
+                continue  # nobody walked into the far corner: stays unpainted
+            res = demo_scan_at(xm, ym, epoch + 10 * n)
+            got = survey_measure.readings_from_records(res.records, epoch + 10 * n, epoch + 10 * n)
+            points.append(
+                sm.Point(
+                    xm * DEMO_PX_PER_M,
+                    ym * DEMO_PX_PER_M,
+                    epoch + 10 * n,
+                    got.readings,
+                    got.ignored_old,
+                    got.age_unknown,
+                )
+            )
+            n += 1
+    return sm.Survey(
+        plan=sm.Plan(DEMO_PLAN_W, DEMO_PLAN_H, demo_plan_png()),
+        scale=sm.Scale(DEMO_PX_PER_M, sm.UNIT_M),
+        points=points,
+        radius_m=5.0,
+    )

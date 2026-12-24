@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .monitor import ConnectionSample
 from .parse import BssRecord
+from .survey_model import Survey
 
 _FORMULA_START = set("=+-@\t\r\n")
 
@@ -41,6 +42,22 @@ HISTORY_HEADER = [
     "tx_rate_kbps_unit_unverified",
     "event",
     "event_detail",
+]
+
+POINTS_HEADER = [
+    "point",
+    "x_px",
+    "y_px",
+    "x_m",
+    "y_m",
+    "time_utc",
+    "ignored_old_entries",
+    "age_unknown_entries",
+    "ssid",
+    "bssid",
+    "rssi_dbm",
+    "channel",
+    "band",
 ]
 
 
@@ -116,3 +133,29 @@ def history_to_csv(path: Path | str, rows: Iterable[tuple[ConnectionSample, str]
             ]
         )
     _write_csv(path, HISTORY_HEADER, out)
+
+
+def points_to_csv(path: Path | str, survey: Survey) -> None:
+    """One row per access point heard at each survey point; a point that heard nothing keeps
+    one row with the network columns blank. Positions in metres are blank without a scale."""
+    ppm = survey.scale.px_per_m
+    rows: list[list[str]] = []
+    for n, p in enumerate(survey.points, start=1):
+        head = [
+            str(n),
+            f"{p.x:.1f}",
+            f"{p.y:.1f}",
+            "" if ppm is None else f"{p.x / ppm:.2f}",
+            "" if ppm is None else f"{p.y / ppm:.2f}",
+            _iso(p.time),
+            str(p.ignored_old),
+            str(p.age_unknown),
+        ]
+        if not p.readings:
+            rows.append([*head, "", "", "", "", ""])
+        for r in p.readings:
+            rows.append(
+                [*head, csv_safe(r.ssid), csv_safe(r.bssid), str(r.rssi_dbm), _num(r.channel)]
+                + [csv_safe(r.band)]
+            )
+    _write_csv(path, POINTS_HEADER, rows)

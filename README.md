@@ -1,8 +1,9 @@
 # wifi-analyzer
 
 A Windows 11 Wi-Fi analyzer, built to help improve Cisco wireless performance.
-This is **step 1** (the 0.2.0 release rebuilds the window in Qt): a read-only scanner and connection monitor. Later steps
-(floor-plan walk survey, Cisco 9800 data, monitor-mode capture) are not built.
+This is **step 2** (0.3.0): a read-only scanner and connection monitor, plus a floor-plan walk
+survey with heatmaps. Later steps (Cisco 9800 data, monitor-mode capture, reports, AP
+placement and predictive planning) are not built.
 
 It only reads and scans. It never connects, disconnects or changes Wi-Fi profiles.
 
@@ -18,6 +19,17 @@ It only reads and scans. It never connects, disconnects or changes Wi-Fi profile
   channel, band and link rates, polled every 2 seconds. The Connection tab adds a
   signal-over-time graph (last 5 minutes) and a log of roams (BSSID change),
   disconnects and reconnects.
+- **Survey**: load a floor plan (PNG, JPG or BMP) or use a blank grid, set the scale by
+  clicking two points and typing the distance (metres or feet), then click where you stand.
+  Each click starts one measurement: stand still while it runs. Only access points heard in
+  a scan requested after the click are recorded; cached entries older than the click are
+  dropped and counted. Heatmap layers: strongest signal, one network (SSID), one access point
+  (BSSID), second-strongest AP, number of APs at or above a level, and co-channel overlap
+  (other APs on the same band and channel as the strongest AP, above a level). The legend
+  shows units. Areas below the **pass level** are hatched; nothing is painted farther than
+  the **radius** from a measured point. Wheel zooms, dragging pans, **Fit** shows the whole
+  plan. Undo (Ctrl+Z) and Delete point; the program asks before unsaved work is lost.
+  Save and open `.wfsurvey` files; export the heatmap as PNG and the points as CSV.
 - **Look**: a Qt window that follows the Windows light or dark setting. Signal is
   shown as a bar and a colour as well as the number.
 - **CSV export** of the scan list and of the connection history. Cells that
@@ -60,8 +72,9 @@ Other problems (no Wi-Fi adapter, radio off, WLAN service stopped or
 ```
 WiFiAnalyzer.exe              live scan (Windows)
 WiFiAnalyzer.exe --demo       full UI from synthetic data (any OS with PySide6)
-WiFiAnalyzer.exe --self-test  no window shown: check parsing, export and that the main window
-                              builds with its icon, on synthetic data; exit 0 or 1
+WiFiAnalyzer.exe --self-test  no window shown: check parsing, export, heatmaps, the survey file
+                              and that the main window builds with its icon, on synthetic
+                              data; exit 0 or 1
 WiFiAnalyzer.exe --self-test --report result.txt   also write the result to a file
 WiFiAnalyzer.exe --screenshots DIR   render each tab (light and dark) to PNG in DIR, then exit
 WiFiAnalyzer.exe --help
@@ -124,6 +137,52 @@ the exe and the screenshots as separate artifacts. The exe is much larger than t
 Licences: PySide6 and Qt are used under the GPL-3.0, like this project. See
 `THIRD_PARTY_NOTICES.md`.
 
+## Walk survey: method and defaults
+
+- **Interpolation**: inverse-distance weighting with power 2 (Shepard's method) over the
+  measured points within the radius of each cell centre. Midway between two points 10 m
+  apart at -40 and -80 dBm the value is -60 dBm. A cell with no point within the radius is
+  not painted, and the painted edge fades over its last quarter. Values come from a grid of
+  at most 12,000 cells, drawn cell by cell without smoothing (so a cell's colour is never
+  blended with its neighbour's); 300 points redraw in well under a second here.
+- **A measured point is never shown better than it measured**, on any layer, at any plan
+  size or scale: a cell that holds measured points shows the worst of their own values, not
+  the interpolated value at its centre. So a cell with a passing and a failing point shows
+  the failing one (hatched), and the readout says it is the worst of several points. Worst
+  means the weakest signal, the fewest APs at or above the level, or the most co-channel
+  overlap. Where point rings overlap, the worse ring is drawn on top. The legend says this.
+  Tests check it on random plans through the values and the rendered pixels.
+- **Not heard is a value**: where a chosen network or AP is not heard at a point, that
+  point counts as -100 dBm and the readout says "not heard". It is not missing data.
+- **Defaults are this project's choices, not standards**: pass level -67 dBm, radius 8 m,
+  the colour scale -90 to -30 dBm, the -100 dBm stand-in for "not heard", and the
+  hatch for failing areas. Change the level and radius in the tab; they are saved in the
+  survey file. The AP-count and co-channel layers use the same level.
+- **Colour**: four bands of a one-hue blue ramp, split at the pass level so there is a
+  visible step there (below level-10, below the level, below level+10, above; for the
+  count layers 0, 1, 2, 3 or more). Light paper uses pale for weak; dark paper reverses the
+  ramp. The legend swatches are composited exactly like the map. The bands differ by at
+  least 13 CIELAB units from each other and from the paper, also under protanopia,
+  deuteranopia and tritanopia simulation (a test checks this). Areas below the pass level
+  also carry a hatch, so colour is never the only cue. Floor plans are drawn on their own
+  (light) paper in both Windows themes; a blank grid follows the theme.
+- **Radius is a hard limit**: colour is clipped to circles of the radius around the
+  points, whatever the grid cell size.
+- **The map never changes because of how many points there are.** Every cell uses every
+  measured point within the radius; nothing is averaged, thinned or skipped, and the grid
+  cell size depends only on the plan size. A big survey is therefore slow to calculate
+  (5000 points took about 4 s here), so above a work estimate it is calculated on a worker
+  thread: the window stays usable and shows "Calculating the heatmap...". Exporting the PNG
+  meanwhile waits for the calculation (the window keeps working and says so) and then saves.
+  If the calculation fails, the message line says so. The radius mask used for clipping is
+  built once and cached until the points, radius or scale change.
+- **Survey file** (`.wfsurvey`): versioned JSON with the floor plan embedded as PNG. Opening
+  treats the file as untrusted: size limits, strict types, finite numbers, no unknown
+  fields, nothing is ever executed. A file saved by a newer version is refused with a
+  message. **Survey files, CSV exports and heatmap images hold real network names (SSIDs),
+  BSSIDs (access point addresses) and your floor plan. Do not commit or share them
+  casually; `*.wfsurvey` is in `.gitignore`.**
+
 ## Security notes
 
 SSIDs and beacon elements come from strangers. Every read is bounded by the
@@ -135,17 +194,32 @@ closed.
 ## Limits
 
 - Beacon-based data only: no client counts per AP beyond what the AP advertises,
-  no packet capture, no dead-spot mapping yet.
+  no packet capture. The survey maps what this adapter hears at the points you measure;
+  it does not place APs, predict coverage or produce reports.
+- Survey: stop-and-measure only (no continuous walk); floor plans are images, not PDF.
+- Survey AP counting is an **assumption**: for the second-best AP, AP count and co-channel
+  overlap layers, BSSIDs on the same band and channel whose addresses differ only in the
+  last hex digit are counted as one AP (one radio with several SSIDs); an unknown channel
+  never merges. Two separate radios on one channel that differ only in the last digit are
+  merged by mistake. The beacon does not
+  say this; the rule lives in one function (`heatmap.ap_key`) so a BSSID-to-AP-name list can
+  override it. Overlap counts only the same band and channel: **adjacent-channel and
+  channel-width overlap are not counted.**
 - Channel width comes from HT and VHT Operation elements. For 6 GHz it is shown
   as unknown (the HE Operation field order is not verified). VHT "80+80" and
   "80 with a second segment" are labelled, not measured.
+- Survey: where several measured points share one map cell, the cell shows the worst of
+  them, so a failing point can mark the area up to one cell (about 0.2 to 0.5 m on typical plans,
+  larger on a very large plan) around it as failing, never the reverse.
+- Survey: at the smallest zoom on a very thin plan the map picture is scaled down without
+  smoothing, so a single cell can drop out of the picture there; zoom in or use Fit.
 - Windows may return a cached list; scan results depend on the adapter driver.
 - A scan takes about 4 seconds (the app waits; it does not use scan notifications).
 - Windows only, for live data.
 
 ## What is unverified
 
-The 0.1.0 exe was run on a Windows 11 laptop. The 0.2.0 Qt window has so far been
+The 0.1.0 exe was run on a Windows 11 laptop. The 0.2.0 Qt window and the 0.3.0 Survey tab have so far been
 rendered only on the offscreen platform (Fusion style) and in unit tests. Treat the
 following as untested until someone runs it:
 
@@ -168,3 +242,9 @@ following as untested until someone runs it:
   headers, not the IEEE text; the code was written independently.
 - The unsigned exe has not been checked against SmartScreen or any antivirus.
 - The new CI steps (exe size, native screenshots) have not run yet.
+- **Survey freshness**: that `ullHostTimestamp` is a FILETIME (100 ns since 1601) is
+  assumed. The program checks the converted time is plausible and otherwise keeps the
+  entry and counts it as "age unknown", so a different meaning cannot delete data. Whether
+  Windows really returns cached entries older than a requested scan, and how often, has
+  not been observed on hardware.
+- The survey on a real adapter, with a real floor plan, on Windows 11, has not been run.

@@ -62,6 +62,9 @@ class BssRecord:
     station_count: int | None
     utilisation_pct: float | None
     phy_type: str
+    # ullHostTimestamp as Windows gives it. Its unit and epoch are UNVERIFIED (assumed a FILETIME:
+    # 100 ns since 1601). 0 means not given.
+    host_timestamp: int = 0
 
 
 @dataclass(frozen=True)
@@ -76,6 +79,7 @@ class ScanResult:
     records: list[BssRecord]
     note: str = ""
     truncated: bool = False
+    fresh: bool = True  # False: Windows did not start a scan, so the list is its cached one
 
 
 @dataclass(frozen=True)
@@ -211,6 +215,7 @@ def _parse_entry(buf: bytes, start: int, limit: int) -> BssRecord:
         station_count=info.station_count,
         utilisation_pct=info.utilisation_pct,
         phy_type=phy_name(e.dot11BssPhyType),
+        host_timestamp=e.ullHostTimestamp,
     )
 
 

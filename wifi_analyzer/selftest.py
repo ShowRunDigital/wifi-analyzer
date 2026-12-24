@@ -10,7 +10,9 @@ import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
-from . import export, monitor, parse
+from . import export, monitor, parse, survey_file
+from . import heatmap as hm
+from . import survey_model as sm
 from . import synthetic as syn
 from . import wlan_structs as S
 
@@ -100,6 +102,42 @@ def _check_demo() -> None:
     assert {e.kind for e in h.events} == {"roam", "disconnect", "reconnect"}
 
 
+def _check_heatmap() -> None:
+    def at(x_m: float, *rssi: int) -> sm.Point:
+        readings = tuple(
+            sm.Reading(f"02:00:00:00:{i:02x}:01", "Corp", r, 36, "5 GHz")
+            for i, r in enumerate(rssi)
+        )
+        return sm.Point(x_m * 40.0, 40.0, 1.0, readings)
+
+    a, b = at(0.0, -40, -70), at(10.0, -80)
+    spec = hm.LayerSpec(hm.STRONGEST)
+    grid = hm.compute_grid(800, 200, 40.0, [a, b], spec, 8.0)
+    mid = grid.value_at(5.0 * 40.0, 40.0)
+    assert mid is not None and abs(mid - -60.0) <= 3.0, mid  # a cell, so near the midpoint
+    assert grid.value_at(790.0, 190.0) is None, "painted beyond the radius"
+    only_first = hm.LayerSpec(hm.AP, key="02:00:00:00:01:01")
+    assert hm.point_value(only_first, b) == sm.NOT_HEARD_DBM, "not heard must be a value"
+    assert hm.point_value(hm.LayerSpec(hm.SECOND), a) == -70
+
+
+def _check_survey_file() -> None:
+    survey = syn.demo_survey()
+    again = survey_file.loads(survey_file.dumps(survey))
+    assert again == survey and again.plan.png == survey.plan.png
+    with tempfile.TemporaryDirectory(prefix="wifi-selftest-") as d:
+        path = Path(d) / "demo.wfsurvey"
+        survey_file.save_survey(path, survey)
+        assert survey_file.load_survey(path) == survey
+        path.write_text("{", encoding="utf-8")
+        try:
+            survey_file.load_survey(path)
+        except survey_file.SurveyFileError:
+            pass
+        else:
+            raise AssertionError("a corrupt survey file was accepted")
+
+
 def _check_window() -> str:
     """Build the main window (never shown), check the icon, and report the Qt style."""
     from . import ui
@@ -111,7 +149,7 @@ def _check_window() -> str:
     win = ui.MainWindow(syn.DemoSource(), demo=True, autostart=False)
     try:
         assert not win.windowIcon().isNull(), "window icon is empty"
-        assert win.tabs.count() == 3, win.tabs.count()
+        assert win.tabs.count() == 4, win.tabs.count()
     finally:
         win.close()
     return f"style: {app.style().name()}"
@@ -125,6 +163,8 @@ CHECKS: list[tuple[str, Callable[[], str | None]]] = [
     ("CSV export and formula neutralising", _check_export),
     ("roam, disconnect and reconnect detection", _check_monitor),
     ("demo data", _check_demo),
+    ("heatmap interpolation, radius and not-heard values", _check_heatmap),
+    ("survey file save, open and refusal of corrupt files", _check_survey_file),
     ("main window and icon", _check_window),
 ]
 
