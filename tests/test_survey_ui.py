@@ -633,6 +633,33 @@ class FileTests(TabCase):
             img = QImage(str(png))
             self.assertEqual(img.pixelColor(img.width() - 3, 3).name(), "#ffffff")
 
+    def export_ok(self, tab, name):
+        with tempfile.TemporaryDirectory(prefix="wf-survey-20-") as d:
+            png = Path(d) / name
+            self.assertTrue(tab.export_png(png), tab.message.text())
+            self.assertFalse(QImage(str(png)).isNull())
+        self.assertNotIn("not saved", tab.message.text())
+
+    def test_points_but_no_scale_exports_the_plan_without_a_heatmap(self):
+        survey = syn.demo_survey()
+        survey.scale = sm.Scale(None, survey.scale.unit)  # no grid is ever built without a scale
+        tab = self.make(survey=survey)
+        self.assertIsNone(tab.view.grid)
+        self.assertFalse(tab.view.grid_expected())
+        self.export_ok(tab, "noscale.png")
+
+    def test_a_layer_with_no_data_still_exports(self):
+        tab = self.make(survey=syn.demo_survey())
+        tab.view.set_spec(hm.LayerSpec(hm.NETWORK, "No such network"))  # matches nothing
+        self.assertTrue(tab.view.grid_expected())
+        self.assertIsNotNone(tab.view.grid)  # a grid of cells that are not heard
+        self.export_ok(tab, "nodata.png")
+
+    def test_a_survey_with_no_points_still_exports(self):
+        tab = self.make(survey=sm.blank_survey())
+        self.assertFalse(tab.view.grid_expected())
+        self.export_ok(tab, "nopoints.png")
+
 
 class PlanLoadTests(unittest.TestCase):
     def test_png_jpg_bmp_are_loaded_and_kept_as_png(self):

@@ -1311,9 +1311,8 @@ class SurveyTab(QWidget):
                 if not self.message.text().startswith("The heatmap could not"):
                     self.say("The picture was not saved: the heatmap calculation was stopped.")
                 return False
-        if self.view.diff_kind is None and self.view.grid is None and self.survey.points:
+        if self.view.grid is None and self.view.grid_expected():
             # stopped or failed earlier: a picture now would show the plan with no heatmap
-            # (no points means there is nothing to calculate, so no grid is right)
             if not self.message.text().startswith("The heatmap could not"):
                 self.say("The picture was not saved: the heatmap calculation was stopped.")
             return False
