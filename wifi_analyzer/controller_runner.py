@@ -36,12 +36,16 @@ class ControllerRunner:
         self._last_start: float | None = None
         self._results: queue.Queue[RunResult] = queue.Queue()
         self._running = False
+        self._running_gen = 0
 
     @property
     def generation(self) -> int:
         return self._gen
 
     def busy(self) -> bool:
+        """A run has started and its result has not been taken by poll() yet. Ending the run in
+        poll() (not in the worker) means a result can never be missed: while the worker is
+        still going, or its result is waiting in the queue, this is True."""
         return self._running
 
     def is_current(self, result: RunResult) -> bool:
@@ -65,6 +69,7 @@ class ControllerRunner:
         self._gen += 1
         gen = self._gen
         self._running = True
+        self._running_gen = gen
         threading.Thread(target=self._work, args=(gen, source, token), daemon=True).start()
         return gen
 
@@ -77,13 +82,15 @@ class ControllerRunner:
             result = RunResult(
                 gen, token, None, ("internal", f"Unexpected error ({type(exc).__name__}).")
             )
-        self._running = False  # before the result is visible, so the next start is allowed
-        self._results.put(result)
+        self._results.put(result)  # queued first; poll() is what ends the run (see busy)
 
     def poll(self) -> list[RunResult]:
         out = []
         while True:
             try:
-                out.append(self._results.get_nowait())
+                res = self._results.get_nowait()
             except queue.Empty:
                 return out
+            if res.gen == self._running_gen:
+                self._running = False  # the run that is in progress has delivered
+            out.append(res)

@@ -84,6 +84,35 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(len(wait_for(r)), 1)
         self.assertEqual(r.poll(), [])
 
+    def test_a_finished_result_cannot_be_missed(self):
+        """While a result waits in the queue the run still counts as in progress, so a poller
+        that sees "not busy" has already been given the result."""
+        import time
+
+        gate = Gate()
+        r = cr.ControllerRunner(Clock())
+        r.start(gate, ("t",))
+        self.assertTrue(gate.entered.wait(30))
+        gate.release.set()
+        end = time.monotonic() + 30
+        while r._results.empty() and time.monotonic() < end:
+            time.sleep(0.001)
+        self.assertFalse(r._results.empty())
+        self.assertTrue(r.busy())  # queued but not yet taken
+        (res,) = r.poll()
+        self.assertEqual(res.token, ("t",))
+        self.assertFalse(r.busy())  # taken: now the next run may start
+
+    def test_a_cancelled_runs_result_still_ends_the_run(self):
+        gate = Gate()
+        r = cr.ControllerRunner(Clock())
+        r.start(gate, ())
+        self.assertTrue(gate.entered.wait(30))
+        r.cancel()
+        gate.release.set()
+        wait_for(r)
+        self.assertFalse(r.busy())
+
     def test_automatic_runs_wait_30_seconds_but_a_manual_one_is_allowed_sooner(self):
         clock = Clock()
         r = cr.ControllerRunner(clock)

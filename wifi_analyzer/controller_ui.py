@@ -300,7 +300,7 @@ class ControllerTab(QWidget):
         for edit in (self.host_edit, self.user_edit, self.ca_edit):
             edit.textChanged.connect(self._settings_changed)
         self.remember_box.toggled.connect(self._remember_toggled)
-        self.auto_combo.currentIndexChanged.connect(lambda _i: self._arm_auto())
+        self.auto_combo.currentIndexChanged.connect(self._auto_changed)
         if demo:
             self.show_docs(syn.demo_controller_docs(0), "demo")
         else:
@@ -456,10 +456,19 @@ class ControllerTab(QWidget):
         self.records = list(records)
         self._rematch()
 
-    def show_docs(self, docs: dict[str, Any], kind: str, where: str = "") -> None:
-        """Parse four responses and show them. kind: "live", "demo" or "capture"."""
+    def show_docs(self, docs: dict[str, Any], kind: str, where: str = "") -> bool:
+        """Parse four responses and show them. kind: "live", "demo" or "capture". If they
+        cannot be read, nothing changes and a message says so."""
+        try:
+            snapshot = cm.parse_all(docs)
+        except Exception as exc:  # untrusted data: whatever it does, the window must survive
+            self._set_status(
+                f"The controller's data could not be read ({type(exc).__name__}). "
+                "What was shown before is unchanged."
+            )
+            return False
         self.docs = docs
-        self.snapshot = cm.parse_all(docs)
+        self.snapshot = snapshot
         self._source = kind
         self.matches = cm.match_scan(self.snapshot.radios, self.records) if self.records else None
         self.model.set_data(self.snapshot.radios, self.matches)
@@ -479,6 +488,7 @@ class ControllerTab(QWidget):
         self._set_status(text)
         self._update_summary()
         self.save_btn.setEnabled(True)
+        return True
 
     # -------------------------------------------------------------------- fetching
     def _settings_changed(self, _text: str = "") -> None:
@@ -556,9 +566,11 @@ class ControllerTab(QWidget):
             if self.demo:
                 self.show_docs(res.fetch.docs, "demo")
             else:
-                self.show_docs(res.fetch.docs, "live", f"{res.token[0]}:{res.token[1]}")
-                self._remember()
+                if self.show_docs(res.fetch.docs, "live", f"{res.token[0]}:{res.token[1]}"):
+                    self._remember()
             self._arm_auto()
+            if not self.demo and not cc.clamp_auto_refresh(self.auto_combo.currentData()):
+                self.password_edit.clear()  # manual refresh: the password is asked for again
         if not self.runner.busy():
             self.poll_timer.stop()
 
@@ -567,6 +579,11 @@ class ControllerTab(QWidget):
             self.store.save(self.host_edit.text().strip(), self.user_edit.text().strip())
         else:
             self.store.clear()
+
+    def _auto_changed(self, _index: int = 0) -> None:
+        self._arm_auto()
+        if not self.demo and not cc.clamp_auto_refresh(self.auto_combo.currentData()):
+            self.password_edit.clear()  # no refresh will need it any more
 
     def _arm_auto(self) -> None:
         seconds = cc.clamp_auto_refresh(self.auto_combo.currentData())
@@ -590,8 +607,7 @@ class ControllerTab(QWidget):
             self.prompts.error(self, "Capture", f"This file was not opened: {exc}")
             return False
         self._settings_changed()
-        self.show_docs(docs, "capture", Path(path).name)
-        return True
+        return self.show_docs(docs, "capture", Path(path).name)
 
     def on_save_capture(self) -> None:
         if self.docs is None:

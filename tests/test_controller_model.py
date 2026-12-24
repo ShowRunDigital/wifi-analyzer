@@ -198,6 +198,63 @@ class ParseTests(unittest.TestCase):
             self.assertEqual(text, f"{value} (unit unverified)")
             self.assertNotIn("MHz", text)
 
+    def test_state_codes_are_the_yang_enum_values_only(self):
+        def state(**kw):
+            return cm.cell_texts(only(cm.parse_all(radio_entry(docs(), **kw))), None)["state"]
+
+        self.assertEqual(state(**{"admin-state": 1, "oper-state": 0}), "up")  # enabled, radio-up
+        self.assertEqual(state(**{"admin-state": 1, "oper-state": 1}), "down")  # radio-down
+        self.assertEqual(state(**{"admin-state": 2}), "disabled")
+        for bad in (0, 3, 99, -1, True, 1.0):
+            self.assertEqual(state(**{"admin-state": bad, "oper-state": 0}), "unknown", bad)
+        self.assertEqual(state(**{"oper-state": 5}), "unknown")
+
+    def test_any_json_type_in_any_field_is_tolerated(self):
+        hostile = [
+            [],
+            {},
+            [1, "a"],
+            {"a": [1]},
+            None,
+            True,
+            False,
+            1.5,
+            -1,
+            10**30,
+            "x",
+            "",
+            "\x00",
+        ]
+        base = docs()
+        count = 0
+
+        def places(node, path=()):
+            if isinstance(node, dict):
+                for k, v in node.items():
+                    yield from places(v, path + (k,))
+            elif isinstance(node, list):
+                for i, v in enumerate(node):
+                    yield from places(v, path + (i,))
+            yield path
+
+        for name, doc in base.items():
+            for path in places(doc):
+                if not path:
+                    continue
+                for value in hostile:
+                    variant = copy.deepcopy(base)
+                    node = variant[name]
+                    for ref in path[:-1]:
+                        node = node[ref]
+                    node[path[-1]] = value
+                    snap = cm.parse_all(variant)  # must not raise
+                    self.assertIsInstance(snap.radios, tuple)
+                    for radio in snap.radios:
+                        cm.cell_texts(radio, None)
+                        cm.filter_matches(radio, None, "x")
+                    count += 1
+        self.assertGreater(count, 500)
+
     def test_band_names(self):
         for raw, want in (
             ("dot11-2-dot-4-ghz-band", "2.4 GHz"),

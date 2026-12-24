@@ -395,21 +395,35 @@ can do more, so create a dedicated account for it (and rotate its password), not
 paths has not been checked.)
 
 **Controller-side setup: these are changes YOU make on the controller, not this program.**
-Run them yourself, in your change process, and only if RESTCONF is not already on. Check the
-Cisco documentation for your IOS XE release first (the commands below are the usual ones and
-have not been checked against your version):
+Make them yourself, in your own change process. Cisco documents the commands in the IOS XE 17.4
+RESTCONF chapter and in the Catalyst 9800 programmability deployment guide; the 17.12 chapter
+was not found, so check your release's documentation before you run anything.
+
+> **WARNING: read this before you type any `aaa` command.** Many production controllers already
+> use AAA (local, TACACS+ or RADIUS), and most already have `aaa new-model`. Re-entering the
+> `default` method lists **replaces** the existing ones and can lock administrators out (this is
+> general IOS behaviour, not something this project tested). First back up the configuration,
+> keep a console session open, and look at what is there now with `show run | section aaa`. If
+> the controller already uses AAA, do not paste the lines below: ask whoever owns AAA to add the
+> dedicated account in the way your network does it.
 
 ```
 ! 1. HTTPS server and RESTCONF (changes the controller)
 ip http secure-server
-ip http authentication local
 restconf
-! 2. A dedicated account, authenticated locally (changes the controller)
+! 2. Only on a controller with no AAA yet (see the warning above; changes the controller)
 aaa new-model
 aaa authentication login default local
 aaa authorization exec default local
-username wifi-reader privilege 15 secret <a long random password>
+! 3. A dedicated account (changes the controller). Cisco's examples show "username <name>
+!    privilege 15 ..."; using "secret" for the password is our inference.
+username <name> privilege 15 secret <a long random password>
 ```
+
+To check that RESTCONF is running, use `show platform software yang-management process`.
+To undo (inferred, not from the guides): `no restconf` and remove the account
+(`no username <name>`). Do **not** remove `ip http secure-server` if the controller's web UI
+uses it.
 
 Give the controller a certificate your laptop trusts (or point **CA file** at the CA that signed
 it). The paths read are `/restconf/data/Cisco-IOS-XE-wireless-access-point-oper:access-point-oper-data/`
@@ -419,8 +433,11 @@ it). The paths read are `/restconf/data/Cisco-IOS-XE-wireless-access-point-oper:
 
 **Saving a capture for the author.** *Save capture...* writes the four responses with AP names,
 MAC addresses, IP addresses and SSIDs replaced consistently (the same real value always gets the
-same replacement, so the lists still join) and **every other text value replaced**; numbers and
-the enumeration fields keep their real values, so the shapes are real. The file holds no host,
+same replacement, so the lists still join) and **every other text value replaced**. Only the fixed field
+names of the four lists are kept as object keys (any other key is replaced), and a known field
+keeps its value only if it is inside what that field can hold (a number in its range, an
+enumeration from a fixed set, a Cisco AP model number shape); anything else is replaced. So a
+field the program does not know shows up as `key-001` with its structure only. The file holds no host,
 user name or password. Open it and look before you send it. *Load capture...* shows such a
 file offline (marked as not live; its BSSIDs will not match your scan). `--demo` uses
 synthetic controller data and sends nothing.

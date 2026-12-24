@@ -2,6 +2,7 @@
 
 import copy
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -128,7 +129,13 @@ class SanitiseTests(unittest.TestCase):
         self.assertTrue(radio["wtp-mac"].startswith("00:00:5e:00:53:"))
         capwap = out["capwap-data"][AP + "capwap-data"][0]
         self.assertTrue(capwap["ip-addr"].startswith("192.0.2."))
-        self.assertTrue(capwap["extra-list"][0].startswith("2001:db8:"))
+        extra = next(v for k, v in capwap.items() if k.startswith("key-") and isinstance(v, list))
+        self.assertTrue(extra[0].startswith("text-"))  # an unknown field: never an address
+        self.assertTrue(
+            cm.normalise_mac(radio["vap-oper-config"][0]["bssid-mac"]).startswith("00:00:5e:00:53:")
+        )
+        out_text = json.dumps(out)
+        self.assertNotIn("2001:db8", out_text)  # no IPv6 was in a known field
 
     def test_shapes_survive(self):
         out = cap.sanitise(real_docs())
@@ -138,32 +145,76 @@ class SanitiseTests(unittest.TestCase):
         self.assertEqual(radio["current-active-band"], "dot11-5-ghz-band")
         self.assertEqual(radio["phy-ht-cfg"], {"cfg-data": {"curr-freq": 36, "chan-width": 80}})
         self.assertEqual(radio["radio-slot-id"], 1)
-        self.assertEqual(radio["big"], "1234567890123")  # a number sent as a string
         capwap = out["capwap-data"][AP + "capwap-data"][0]
         self.assertEqual(capwap["device-detail"]["static-info"]["ap-models"]["model"], "C9120AXI-B")
-        self.assertEqual(capwap["extra-list"][1:], [5, True, None])
         self.assertIn(AP + "capwap-data", out["capwap-data"])  # the module-qualified key
+
+    def test_unknown_fields_keep_their_shape_but_none_of_their_text_or_numbers(self):
+        capwap = cap.sanitise(real_docs())["capwap-data"][AP + "capwap-data"][0]
+        unknown = [v for k, v in capwap.items() if k.startswith("key-")]
+        self.assertGreaterEqual(len(unknown), 4)
+        for value in unknown:
+            self.assertNotIn("Springfield", json.dumps(value))
+        extra = next(v for v in unknown if isinstance(v, list))
+        self.assertEqual(extra[1:], [0, True, None])
+        self.assertTrue(extra[0].startswith("text-"))
 
     def test_unknown_string_fields_are_replaced_not_passed_through(self):
         out = cap.sanitise(real_docs())
-        capwap = out["capwap-data"][AP + "capwap-data"][0]
-        self.assertTrue(capwap["location"].startswith("text-"))
-        self.assertTrue(capwap["contact"].startswith("text-"))
-        self.assertNotEqual(capwap["location"], capwap["contact"])
-        self.assertTrue(capwap["device-detail"]["static-info"]["serial"].startswith("text-"))
-
-    def test_a_known_enum_field_with_an_odd_value_is_replaced(self):
-        docs = {
-            "radio-oper-data": [{"admin-state": "enabled and my secret", "radio-mode": "x" * 200}]
-        }
-        out = json.dumps(cap.sanitise(docs))
-        self.assertNotIn("secret", out)
-        self.assertNotIn("x" * 70, out)
-
-    def test_odd_keys_are_replaced(self):
-        out = cap.sanitise(real_docs())
         text = json.dumps(out)
-        self.assertNotIn("odd key with spaces", text)
+        for name in ("location", "contact", "serial", "free-text", "odd key with spaces", "12345"):
+            self.assertNotIn(name, text)
+
+    def test_object_keys_are_an_allow_list(self):
+        for key in (
+            "aa:bb:cc:11:22:33",
+            "AA-BB-CC-11-22-33",
+            "10.20.30.40",
+            "Springfield-HQ-Lobby",
+            "wtp-name-extra",
+            "serial",
+        ):
+            out = cap.sanitise({"capwap-data": [{key: {"wtp-name": "x"}, "name": "y"}]})
+            self.assertNotIn(key, json.dumps(out), key)
+            self.assertEqual(list(out["capwap-data"][0])[0][:4], "key-")
+        out = cap.sanitise({"capwap-data": [{"wtp-name": "x"}]})
+        self.assertIn("wtp-name", out["capwap-data"][0])
+
+    def test_known_fields_keep_only_what_they_can_hold(self):
+        cases = [
+            ("model", "FOC1234ABCD", None),
+            ("model", "C9120AXI-B", "C9120AXI-B"),
+            ("model", "CW9166I", "CW9166I"),
+            ("model", "AIR-AP3802I-B-K9", "AIR-AP3802I-B-K9"),
+            ("model", "C9120AXI-B 123456789012", None),
+            ("stations", 123456789012, None),
+            ("stations", "123456789012", None),
+            ("stations", 12, 12),
+            ("stations", "12", "12"),
+            ("stations", -1, None),
+            ("stations", 1.5, None),
+            ("cca-util-percentage", 101, None),
+            ("radio-slot-id", 99, None),
+            ("curr-freq", 36, 36),
+            ("admin-state", "enabled", "enabled"),
+            ("admin-state", "springfield", None),
+            ("admin-state", 7, None),
+            ("oper-state", 0, 0),
+            ("oper-state", "radio-sideways", None),
+            ("current-active-band", "dot11-5-ghz-band", "dot11-5-ghz-band"),
+            ("current-active-band", "dot11-secret-band", None),
+            ("radio-mode", "radio-mode-monitor", "radio-mode-monitor"),
+            ("radio-mode", "radio-mode-springfield", None),
+            ("wtp-mac", "not a mac", None),
+            ("ip-addr", "not an ip", None),
+        ]
+        for key, value, kept in cases:
+            out = cap.sanitise({"radio-oper-data": [{key: value}]})["radio-oper-data"][0][key]
+            if kept is None:
+                self.assertNotEqual(out, value, (key, value))
+                self.assertTrue(out is None or str(out).startswith("text-"), (key, value, out))
+            else:
+                self.assertEqual(out, kept, (key, value))
 
     def test_the_input_is_not_changed(self):
         docs = real_docs()
@@ -209,6 +260,83 @@ class SanitiseTests(unittest.TestCase):
             "00:00:5e:00:53:a0",
         ):
             self.assertNotIn(text, blob)
+
+
+SEEDS = (
+    "Springfield-HQ-Lobby",  # a name
+    "aa:bb:cc:11:22:77",  # a MAC
+    "AA-BB-CC-11-22-78",
+    "10.77.88.99",  # an address
+    "fd00:77::9",
+    "FOC7788XYZ12",  # a serial number
+    "7788990011223344",  # a numeric serial, as text
+)
+NUMERIC_SEED = 7788990011223344
+
+
+def positions(node, path=()):
+    """Every place an identifier could sit: each object key and each scalar value."""
+    if isinstance(node, dict):
+        for k, v in node.items():
+            yield path + (("key", k),)
+            yield from positions(v, path + (("val", k),))
+    elif isinstance(node, list):
+        for i, v in enumerate(node):
+            yield from positions(v, path + (("idx", i),))
+    else:
+        yield path
+
+
+def seeded(doc, path, seed):
+    """A copy of doc with `seed` written at one position (as a key, or as the value there)."""
+    root = {"r": copy.deepcopy(doc)}
+    node = root
+    steps = [("val", "r"), *path]
+    for _kind, ref in steps[:-1]:
+        node = node[ref]
+    kind, ref = steps[-1]
+    if kind == "key":
+        node[str(seed)] = node.pop(ref)
+    else:
+        node[ref] = seed
+    return root["r"]
+
+
+def survives(blob: str, seed) -> bool:
+    if isinstance(seed, int):
+        return re.search(rf"(?<![0-9]){seed}(?![0-9])", blob) is not None
+    return seed.lower() in blob.lower()
+
+
+class SeededIdentifierTests(unittest.TestCase):
+    """Property-style: an identifier written into ANY position of the responses (as a key, or
+    as a value of any known or unknown field) must not come out in the capture."""
+
+    def check(self, docs):
+        count = 0
+        for name, doc in docs.items():
+            for path in positions(doc):
+                if not path:
+                    continue
+                for seed in (*SEEDS, NUMERIC_SEED):
+                    variant = {**docs, name: seeded(doc, path, seed)}
+                    blob = json.dumps(cap.sanitise(variant))
+                    self.assertFalse(survives(blob, seed), f"{seed!r} survived at {name}:{path}")
+                    count += 1
+        return count
+
+    def test_no_seeded_identifier_survives_anywhere(self):
+        total = self.check(real_docs()) + self.check(syn.demo_controller_docs())
+        self.assertGreater(total, 1500)  # it really visited every position with every seed
+
+    def test_the_checker_bites(self):
+        docs = real_docs()
+        path = next(p for p in positions(docs["capwap-data"]) if p and p[-1][0] == "val")
+        variant = seeded(docs["capwap-data"], path, SEEDS[0])
+        self.assertTrue(survives(json.dumps(variant), SEEDS[0]))  # an unsanitised copy leaks
+        self.assertFalse(survives(json.dumps(cap.sanitise({"capwap-data": variant})), SEEDS[0]))
+        self.assertTrue(survives("x 7788990011223344 y", NUMERIC_SEED))
+        self.assertFalse(survives("x 17788990011223344 y", NUMERIC_SEED))
 
 
 class FileTests(unittest.TestCase):

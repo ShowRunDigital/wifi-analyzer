@@ -192,21 +192,33 @@ def _keys(entry: dict) -> tuple[str, int] | None:
     return mac, slot
 
 
-def _state(entry: dict) -> str | None:
-    admin, oper, mode = entry.get("admin-state"), entry.get("oper-state"), entry.get("radio-mode")
-    admin = {"enabled": "enabled", "disabled": "disabled", 1: "enabled", 2: "disabled"}.get(
-        admin.lower() if isinstance(admin, str) else admin
-    )
-    oper = {"radio-up": "up", "radio-down": "down", 0: "up", 1: "down"}.get(
-        oper.lower() if isinstance(oper, str) else oper
-    )
-    if isinstance(entry.get("admin-state"), bool) or isinstance(entry.get("oper-state"), bool):
+# Integer state codes are the YANG enum values of the IOS XE 17.12.1 models: admin-state
+# enabled=1, disabled=2; oper-state radio-up=0, radio-down=1. Any other value is unknown.
+_ADMIN = {"enabled": "enabled", "disabled": "disabled", 1: "enabled", 2: "disabled"}
+_OPER = {"radio-up": "up", "radio-down": "down", 0: "up", 1: "down"}
+
+
+def _lookup(table: dict, value: Any) -> str | None:
+    """Table lookup that accepts any JSON value (a list or object is simply unknown)."""
+    if isinstance(value, bool):
         return None
+    if isinstance(value, str):
+        return table.get(value.lower())
+    if isinstance(value, int):
+        return table.get(value)
+    return None
+
+
+def _state(entry: dict) -> str | None:
+    admin_raw = entry.get("admin-state")
+    admin = _lookup(_ADMIN, admin_raw)
+    if admin is None and admin_raw is not None:
+        return None  # a value that is not one of the enum values: the state is unknown
+    oper = _lookup(_OPER, entry.get("oper-state"))
+    mode = entry.get("radio-mode")
     if admin == "disabled":
         state = "disabled"
-    elif admin == "enabled" and oper in ("up", "down"):
-        state = oper
-    elif admin is None and oper in ("up", "down"):
+    elif admin in ("enabled", None) and oper in ("up", "down"):
         state = oper
     else:
         return None
@@ -295,7 +307,8 @@ def parse_all(docs: dict[str, Any]) -> Snapshot:
     radios = []
     for mac, slot in oper.keys() | load.keys():
         entry = oper.get((mac, slot), {})
-        meas = _get(load.get((mac, slot), {}), "load") or {}
+        meas = _get(load.get((mac, slot), {}), "load")
+        meas = meas if isinstance(meas, dict) else {}
         cap = capwap.get(mac, {})
         band_raw = entry.get("current-active-band")
         band = _BANDS.get(band_raw) if isinstance(band_raw, str) else None

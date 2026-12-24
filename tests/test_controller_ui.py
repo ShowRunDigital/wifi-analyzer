@@ -16,6 +16,7 @@ from PySide6.QtWidgets import QLineEdit
 from fake_controller import PATH_OF, FakeHttps, reply
 from qt_env import ensure_app
 from wifi_analyzer import controller_client as cc
+from wifi_analyzer import controller_model as cm
 from wifi_analyzer import synthetic as syn
 from wifi_analyzer import ui
 from wifi_analyzer.controller_ui import ControllerPrompts, ControllerTab, MemoryStore
@@ -219,6 +220,7 @@ class DemoTabTests(unittest.TestCase):
         docs = syn.demo_controller_docs()
         docs["ap-name-mac-map"][AP + "ap-name-mac-map"][0]["wtp-name"] = "=cmd|' /C calc'!A0"
         self.tab.show_docs(docs, "demo")
+        self.tab.set_scan(syn.DemoSource().scan().records)
         with tempfile.TemporaryDirectory(prefix="wifi-ctrl-test-") as d:
             path = Path(d) / "radios.csv"
             self.assertTrue(self.tab.export_csv(path))
@@ -226,6 +228,10 @@ class DemoTabTests(unittest.TestCase):
                 table = list(csv.reader(fh))
             self.assertEqual(len(table), 12)
             self.assertIn("'=cmd|' /C calc'!A0", [r[0] for r in table])
+            heard = table[0].index("heard")
+            values = {r[heard] for r in table[1:]}
+            self.assertTrue(any(v.startswith("-") and v[1:].isdigit() for v in values), values)
+            self.assertFalse(any(v.startswith("'") for v in values), values)
             self.assertEqual([p.name for p in Path(d).iterdir()], ["radios.csv"])
 
     def test_save_capture_is_sanitised_and_loads_back_offline(self):
@@ -304,6 +310,7 @@ class LiveTabTests(unittest.TestCase):
         first = rows(tab)
         tab.fake.routes = {p: reply(b"", 401) for p in tab.fake.routes}
         tab.clock.t += 5
+        tab.password_edit.setText(PASSWORD)  # a manual fetch cleared it
         tab.on_get()
         pump(tab)
         self.assertIn("rejected", tab.status_label.text())
@@ -363,6 +370,7 @@ class LiveTabTests(unittest.TestCase):
         self.assertEqual(tab.store.dump(), {})
         tab.remember_box.setChecked(True)
         tab.clock.t += 5
+        tab.password_edit.setText(PASSWORD)
         tab.on_get()
         pump(tab)
         self.assertEqual(tab.store.dump(), {"host": "controller.example", "user": "reader"})
@@ -419,6 +427,7 @@ class LiveTabTests(unittest.TestCase):
     def test_an_auto_refresh_that_comes_too_soon_is_not_sent(self):
         tab = self.tab()
         fill(tab)
+        tab.auto_combo.setCurrentIndex(1)
         tab.on_get()
         pump(tab)
         count = len(tab.fake.requests)
@@ -431,11 +440,44 @@ class LiveTabTests(unittest.TestCase):
         pump(tab)
         self.assertEqual(len(tab.fake.requests), count + 4)
 
-    def test_shutdown_clears_the_password_and_stops_everything(self):
+    def test_the_password_is_cleared_after_a_manual_fetch_and_kept_for_auto_refresh(self):
         tab = self.tab()
         fill(tab)
         tab.on_get()
         pump(tab)
+        self.assertEqual(tab.password_edit.text(), "")  # manual: asked for again next time
+        fill(tab)
+        tab.auto_combo.setCurrentIndex(1)
+        tab.clock.t += 5
+        tab.on_get()
+        pump(tab)
+        self.assertEqual(tab.password_edit.text(), PASSWORD)  # auto refresh needs it
+        tab.auto_combo.setCurrentIndex(0)
+        self.assertEqual(tab.password_edit.text(), "")  # and no longer when it is turned off
+
+    def test_unreadable_data_leaves_the_previous_state_and_says_so(self):
+        from unittest import mock
+
+        tab = self.tab()
+        fill(tab)
+        tab.on_get()
+        pump(tab)
+        before, status = rows(tab), tab.snapshot
+        with mock.patch.object(cm, "parse_all", side_effect=TypeError("boom")):
+            self.assertFalse(tab.show_docs({}, "live", "x"))
+        self.assertEqual(rows(tab), before)
+        self.assertIs(tab.snapshot, status)
+        self.assertIn("could not be read", tab.status_label.text())
+        self.assertIn("TypeError", tab.status_label.text())
+        self.assertNotIn("boom", tab.status_label.text())
+
+    def test_shutdown_clears_the_password_and_stops_everything(self):
+        tab = self.tab()
+        fill(tab)
+        tab.auto_combo.setCurrentIndex(1)
+        tab.on_get()
+        pump(tab)
+        self.assertEqual(tab.password_edit.text(), PASSWORD)
         tab.shutdown()
         self.assertEqual(tab.password_edit.text(), "")
         self.assertFalse(tab.auto_timer.isActive())
