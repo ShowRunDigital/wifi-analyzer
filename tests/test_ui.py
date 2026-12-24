@@ -10,7 +10,7 @@ from unittest import mock
 
 from PySide6.QtCore import QEvent, QPointF, Qt
 from PySide6.QtGui import QMouseEvent, QTextDocument
-from PySide6.QtWidgets import QApplication, QLabel, QProxyStyle, QStatusBar, QStyle
+from PySide6.QtWidgets import QApplication, QLabel, QProxyStyle, QStatusBar, QStyle, QTabBar
 
 from qt_env import ensure_app
 from wifi_analyzer import __main__ as cli
@@ -401,6 +401,23 @@ class TabBarTests(WindowCase):
             far = img.pixelColor(bar.width() - 6, bar.height() // 2).name()
             self.assertEqual(far, pal.window().color().name())
 
+    def style_tab_calls(self, bar):
+        style = TabRecorder()
+        bar.setStyle(style)
+        bar.resize(600, bar.sizeHint().height())
+        bar.grab()
+        return style.calls
+
+    def test_negative_case_a_plain_tab_bar_is_painted_by_the_style(self):
+        bar = QTabBar()
+        self.addCleanup(bar.deleteLater)
+        for name in ("a", "b"):
+            bar.addTab(name)
+        self.assertGreater(self.style_tab_calls(bar), 0, "the recorder must see style drawing")
+
+    def test_the_style_paints_no_strip_or_tab_shapes(self):
+        self.assertEqual(self.style_tab_calls(self.win.tabs.tabBar()), 0)
+
     def test_keyboard_focus_is_visible(self):
         bar = self.bar(theme.light_palette())
         plain = bar.grab().toImage()
@@ -420,6 +437,28 @@ class TabBarTests(WindowCase):
     def test_tabs_still_switch(self):
         self.win.tabs.tabBar().setCurrentIndex(2)
         self.assertEqual(self.win.tabs.currentIndex(), 2)
+
+
+class TabRecorder(QProxyStyle):
+    """Counts the style's own tab drawing (tab shapes and the base strip)."""
+
+    def __init__(self):
+        super().__init__("fusion")
+        self.calls = 0
+
+    def drawControl(self, element, option, painter, widget=None):
+        if element in (
+            QStyle.ControlElement.CE_TabBarTab,
+            QStyle.ControlElement.CE_TabBarTabShape,
+            QStyle.ControlElement.CE_TabBarTabLabel,
+        ):
+            self.calls += 1
+        super().drawControl(element, option, painter, widget)
+
+    def drawPrimitive(self, element, option, painter, widget=None):
+        if element == QStyle.PrimitiveElement.PE_FrameTabBarBase:
+            self.calls += 1
+        super().drawPrimitive(element, option, painter, widget)
 
 
 class FrameRecorder(QProxyStyle):
