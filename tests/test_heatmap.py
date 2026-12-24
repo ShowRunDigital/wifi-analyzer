@@ -268,11 +268,12 @@ class ApGroupingTests(unittest.TestCase):
         self.assertEqual(hm.point_value(hm.LayerSpec(hm.NETWORK, "Guest"), p), -50)
 
     def test_one_bssid_heard_twice_counts_once_at_its_strongest(self):
-        p = pt(1, 1, rd(A, -70), rd(A, -48), rd(B, -60))
-        self.assertEqual(hm.point_value(hm.LayerSpec(hm.STRONGEST), p), -48)
-        self.assertEqual(hm.point_value(hm.LayerSpec(hm.SECOND), p), -60)
-        self.assertEqual(hm.point_value(hm.LayerSpec(hm.AP, A), p), -48)
-        self.assertEqual(hm.point_value(hm.LayerSpec(hm.AP_COUNT, level_dbm=-100), p), 2)
+        for first, second in ((-70, -48), (-48, -70)):  # whichever order they arrive in
+            p = pt(1, 1, rd(A, first), rd(A, second), rd(B, -60))
+            self.assertEqual(hm.point_value(hm.LayerSpec(hm.STRONGEST), p), -48)
+            self.assertEqual(hm.point_value(hm.LayerSpec(hm.SECOND), p), -60)
+            self.assertEqual(hm.point_value(hm.LayerSpec(hm.AP, A), p), -48)
+            self.assertEqual(hm.point_value(hm.LayerSpec(hm.AP_COUNT, level_dbm=-100), p), 2)
 
 
 class BudgetTests(unittest.TestCase):
