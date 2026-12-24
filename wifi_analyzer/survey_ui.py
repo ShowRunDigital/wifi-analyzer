@@ -44,11 +44,15 @@ from . import survey_compare as sc
 from . import survey_model as sm
 from .parse import ScanResult
 from .survey_compare_runner import CompareRunner
+from .survey_plan_ui import PlanPanel
+from .survey_plan_view import TOOL_SELECT
 from .survey_results import ResultsPanel
 from .survey_view import LegendWidget, SurveyView
 from .wlan_api import WlanError, open_location_settings
 
 GRID = 8
+SIDE_WIDTH = 190  # the compare and AP tools
+PLAN_WIDTH = 300  # the planning tools
 DIFF_PREFIX = "diff:"
 COMPARE_DEBOUNCE_MS = 350
 MEASURE_TIMEOUT_S = 60.0
@@ -326,6 +330,12 @@ class SurveyTab(QWidget):
         self.btn_fit.setToolTip(
             "Show the whole plan. Wheel zooms, drag pans, + - 0 and arrows work"
         )
+        self.btn_planning = self._button(row, "Planning", self._on_planning_toggled)
+        self.btn_planning.setCheckable(True)
+        self.btn_planning.setToolTip(
+            "Plan before you buy or move an AP: draw walls, place virtual APs and see a "
+            "PREDICTION of the coverage. A prediction is never a measurement"
+        )
         row.addStretch(1)
         self.btn_undo = self._button(row, "Undo", self.undo)
         self.btn_delete = self._button(row, "Delete point", self.delete_selected)
@@ -400,7 +410,21 @@ class SurveyTab(QWidget):
         left.addWidget(self.view, 1)
         left.addWidget(self.legend)
         body.addLayout(left, 1)
-        body.addWidget(self._build_side_panel())
+        self.side_stack = QStackedWidget()
+        self.side_stack.addWidget(self._build_side_panel())
+        self.planner = PlanPanel(self)
+        plan_scroll = QScrollArea()
+        plan_scroll.setWidget(self.planner)
+        plan_scroll.setWidgetResizable(True)
+        plan_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        plan_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        plan_scroll.setAccessibleName("Planning tools")
+        self.side_stack.addWidget(plan_scroll)
+        self.side_stack.setFixedWidth(SIDE_WIDTH)
+        self.view.hovered.connect(self.planner.on_hover)
+        self.view.ap_moved.connect(self.planner.on_ap_moved)
+        self.view.plan_cancel.connect(self.planner.cancel)
+        body.addWidget(self.side_stack)
         col.addLayout(body, 1)
 
         row = QHBoxLayout()
@@ -486,7 +510,7 @@ class SurveyTab(QWidget):
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setFixedWidth(190)
+        scroll.setFixedWidth(SIDE_WIDTH)
         scroll.setAccessibleName("Comparison and access point tools")
         return scroll
 
@@ -512,6 +536,7 @@ class SurveyTab(QWidget):
         self._rebuild_choices()
         self._drop_comparison()  # a comparison belongs to the survey it was made for
         self.view.set_survey(s)
+        self.planner.load_survey()  # the walls and virtual APs are this survey's
         self._apply_spec()
         self._refresh_aps()
         self._update_buttons()
@@ -602,20 +627,63 @@ class SurveyTab(QWidget):
         self._apply_spec()
         self._show_default_hint()
 
+    @property
+    def planning(self) -> bool:
+        """Planning mode is on: the map shows a PREDICTION and measuring is off."""
+        return self.planner.active
+
+    def _on_planning_toggled(self) -> None:
+        self.set_planning(self.btn_planning.isChecked())
+
+    def set_planning(self, on: bool) -> bool:
+        """Switch between measuring and planning. Returns True if the mode is now `on`."""
+        if on == self.planning:
+            self.btn_planning.setChecked(on)
+            return True
+        if self._busy() or self.view.working:
+            self.btn_planning.setChecked(self.planning)
+            self.say("Wait for the measurement or the picture to finish first.")
+            return False
+        self._leave_special_modes()
+        self.btn_planning.setChecked(on)
+        self.planner.set_active(on)
+        self.side_stack.setCurrentIndex(1 if on else 0)
+        self.side_stack.setFixedWidth(PLAN_WIDTH if on else SIDE_WIDTH)
+        if on:
+            self.planner.set_tool(TOOL_SELECT)
+            self.say(
+                "Planning: the map shows a PREDICTION, not a measurement. Measuring is off. "
+                "No measured result changes."
+            )
+        else:
+            self._apply_spec()
+            self._show_default_hint()
+        self._update_buttons()
+        return True
+
     def _busy(self) -> bool:
         """A measurement or an export is in progress: nothing may change the survey or view."""
         return self.is_measuring() or self._exporting
 
     def _update_buttons(self) -> None:
         busy = self._busy()
-        self.btn_undo.setEnabled(self.survey.can_undo and not busy)
-        self.btn_delete.setEnabled(self.view.selected is not None and not busy)
+        if self.planning:
+            self.btn_undo.setEnabled(self.survey.can_undo_plan and not busy)
+            self.btn_delete.setEnabled(self.planner.has_selection() and not busy)
+            self.btn_delete.setText("Delete selected")
+        else:
+            self.btn_undo.setEnabled(self.survey.can_undo and not busy)
+            self.btn_delete.setEnabled(self.view.selected is not None and not busy)
+            self.btn_delete.setText("Delete point")
         for b in (self.btn_plan, self.btn_blank, self.btn_open, self.btn_scale):
             b.setEnabled(not busy)
         self.btn_png.setEnabled(not self._exporting)
         self.btn_results.setEnabled(not busy)
-        for w in (self.layer_box, self.key_box, self.level_spin, self.radius_spin):
-            w.setEnabled(not self._exporting)
+        for w in (self.layer_box, self.key_box, self.radius_spin):
+            w.setEnabled(not self._exporting and not self.planning)
+        self.level_spin.setEnabled(not self._exporting)
+        self.btn_planning.setEnabled(not busy)
+        self.btn_csv.setEnabled(not self.planning)
         has_other = self.other is not None
         self.btn_compare.setEnabled(not busy)
         self.btn_demo_other.setEnabled(not busy)
@@ -679,6 +747,8 @@ class SurveyTab(QWidget):
     def on_plan_click(self, x: float, y: float) -> None:
         if self.view.mode == "scale":
             self._scale_click(x, y)
+        elif self.view.mode == "plan":
+            self.planner.on_click(x, y)
         elif self.view.mode == "place_ap":
             self.place_ap_at(x, y)
         elif self.view.mode == "diff":
@@ -690,6 +760,9 @@ class SurveyTab(QWidget):
         """Start one measurement at plan position (x, y). Returns False if it did not start."""
         if self._exporting:
             self.say("A picture is being saved. Wait for it before measuring.")
+            return False
+        if self.planning:
+            self.say("Planning is on. Press Planning again to measure.")
             return False
         if self.view.diff_kind is not None:
             self.say("A difference map is showing. Choose a signal layer to measure.")
@@ -802,6 +875,8 @@ class SurveyTab(QWidget):
         self._update_buttons()
 
     def delete_selected(self) -> bool:
+        if self.planning:
+            return self.planner.delete_selected()
         i = self.view.selected
         if i is None or self._busy() or not 0 <= i < len(self.survey.points):
             return False
@@ -813,6 +888,8 @@ class SurveyTab(QWidget):
     def undo(self) -> bool:
         if self._busy():
             return False
+        if self.planning:
+            return self.planner.undo()
         what = self.survey.undo()
         if what is None:
             self.say("Nothing to undo.")
@@ -842,12 +919,15 @@ class SurveyTab(QWidget):
         p1, p2 = self._scale_points
         self._scale_points = []
         self.view.scale_marks = []
-        self.view.set_mode("measure")
+        self.view.set_mode(self._base_mode())
         if answer is None:
             self.say("Scale not changed.")
         else:
             self.apply_scale(p1, p2, answer[0], answer[1])
         self.view.update()
+
+    def _base_mode(self) -> str:
+        return "plan" if self.planning else "measure"
 
     def apply_scale(
         self, p1: tuple[float, float], p2: tuple[float, float], distance: float, unit: str
@@ -859,6 +939,7 @@ class SurveyTab(QWidget):
             return False
         self.survey.set_scale(scale)
         self.results.survey_changed()
+        self.planner.scale_changed()  # a prediction depends on the scale
         self._set_radius_spin_quiet()
         self._apply_spec()
         self._update_buttons()
@@ -1275,7 +1356,7 @@ class SurveyTab(QWidget):
 
     # ----------------------------------------------------------------- exports
     def on_export_png(self) -> None:
-        path = self.prompts.save_png(self, "heatmap.png")
+        path = self.prompts.save_png(self, "prediction.png" if self.planning else "heatmap.png")
         if path:
             self.export_png(path)
 
@@ -1283,7 +1364,17 @@ class SurveyTab(QWidget):
         """Everything the exported picture depends on. If it differs afterwards, the picture
         would show something other than what was asked for."""
         s, v = self.survey, self.view
-        return (id(s), v._gen, v.spec, s.plan, s.scale, s.radius_m, s.level_dbm, tuple(s.points))
+        plan = (
+            self.planning,
+            self.planner.state.layer,
+            tuple(s.walls),
+            tuple(s.virtual_aps),
+            tuple(sorted(s.wall_losses.items())),
+            s.exponent_n,
+        )
+        return (
+            id(s), v._gen, v.spec, s.plan, s.scale, s.radius_m, s.level_dbm, tuple(s.points), plan,
+        )  # fmt: skip
 
     def export_png(self, path: Path | str) -> bool:
         """Save the heatmap picture of the survey, layer and settings as they are now.
@@ -1293,6 +1384,15 @@ class SurveyTab(QWidget):
         the controls that could change it are disabled, and anything that still got through (a
         survey opened by code, say) is caught by comparing the token taken at the start."""
         token = self._export_token()
+        if self.planning and (
+            self.planner.state.prediction is None or self.planner.report_result() is None
+        ):
+            self.say(
+                "The picture was not saved: there is no prediction on the map yet ("
+                + (self.planner.state.note or "wait for it")
+                + ")."
+            )
+            return False
         if self.view.working:
             self._exporting = True
             self._update_buttons()
@@ -1361,6 +1461,7 @@ class SurveyTab(QWidget):
         return True
 
     def shutdown(self) -> None:
+        self.planner.shutdown()
         self.results.shutdown()
         self.view.cancel_compute()
         self._stop.set()

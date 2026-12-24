@@ -354,10 +354,50 @@ def _walk(
     )
 
 
+def _demo_planning(survey: sm.Survey) -> None:
+    """Walls and virtual APs for the demo plan (for --demo and the screenshots). The walls are
+    those of the plan picture, with its door gaps; the first four virtual APs sit where the
+    synthetic walk's radios are, with the demo's own synthetic exponent and transmit powers,
+    and two of them are matched to their radio so the prediction can be compared with the
+    walk. (The first two radios share a channel and differ only in the last BSSID digit, so
+    the AP grouping assumption counts them as one radio: they are left unmatched.) The last
+    virtual AP is a planned one that nobody has installed. All of it is made up."""
+    spans = ((0, 180), (240, 470), (530, DEMO_PLAN_H))  # the door gaps of demo_plan_png
+    for x in (400.0, 800.0):
+        for y0, y1 in spans:
+            survey.walls.append(sm.Wall(x, float(y0), x, float(y1), sm.MATERIAL_DRYWALL, None))
+    survey.walls.append(sm.Wall(0.0, 360.0, 400.0, 360.0, sm.MATERIAL_DRYWALL, None))
+    survey.walls.append(sm.Wall(800.0, 360.0, 1200.0, 360.0, sm.MATERIAL_DRYWALL, None))
+    survey.wall_losses[sm.MATERIAL_DRYWALL] = float(_WALL_LOSS_DB)
+    survey.exponent_n = 10 * _PATH_LOSS_EXPONENT
+    for last, name, band, ref, ax, ay, matched in (
+        (0x10, "Demo AP A", parse.BAND_5, 5200.0, 5.0, 5.0, False),
+        (0x11, "Demo AP B", parse.BAND_5, 5200.0, 15.0, 14.0, False),
+        (0x12, "Demo AP C", parse.BAND_5, 5200.0, 25.0, 5.0, True),
+        (0x13, "Demo AP D", parse.BAND_24, 2437.0, 15.0, 3.0, True),
+    ):
+        # the transmit power that gives the walk's level at 1 m: EIRP = level(1 m) + L(1 m)
+        level_1m = {0x13: -34}.get(last, -44)
+        eirp = round(level_1m + 20 * math.log10(ref) - 28, 1)
+        survey.virtual_aps.append(
+            sm.VirtualAp(
+                name, ax * DEMO_PX_PER_M, ay * DEMO_PX_PER_M, band, eirp,
+                (_BSSID_PREFIX + bytes([last])).hex(":") if matched else None,
+            )
+        )  # fmt: skip
+    survey.virtual_aps.append(
+        sm.VirtualAp("Planned AP", 15.0 * DEMO_PX_PER_M, 8.0 * DEMO_PX_PER_M, parse.BAND_5, 17.0)
+    )
+    survey._plan_undo.clear()
+    survey.mark_clean()
+
+
 def demo_survey() -> sm.Survey:
     """A finished synthetic survey on the demo plan, as if someone had walked it."""
     # nobody walked into the far corner: it stays unpainted
-    return _walk(_SURVEY_APS, 1_750_000_000.0, lambda xm, ym: xm >= 21 and ym >= 10.5, [], 5.0)
+    survey = _walk(_SURVEY_APS, 1_750_000_000.0, lambda xm, ym: xm >= 21 and ym >= 10.5, [], 5.0)
+    _demo_planning(survey)
+    return survey
 
 
 def demo_survey_after() -> sm.Survey:

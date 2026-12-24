@@ -83,7 +83,7 @@ APP_USER_MODEL_ID = "ShowRunDigital.WiFiAnalyzer"  # no spaces; groups the taskb
 ICON_PATH = Path(__file__).resolve().parent / "assets" / "app.ico"
 TAB_NAMES = ("networks", "channels", "connection", "survey")
 # pictures --screenshots writes besides one per tab (each in light and dark)
-EXTRA_SHOTS = ("survey-results", "survey-compare")
+EXTRA_SHOTS = ("survey-results", "survey-compare", "survey-plan")
 DEMO_MEASURE_S = 1.0  # how long a demo measurement takes, so the progress shows
 _NO_PARENT = QModelIndex()  # default argument for model methods
 GRID = 8  # spacing unit in px; every margin and gap is a multiple of it
@@ -1027,6 +1027,38 @@ def _grab_compare(win: MainWindow, app: QApplication, path: Path) -> bool:
         tab.clear_comparison()
 
 
+def _grab_plan(win: MainWindow, app: QApplication, path: Path) -> bool:
+    """Screenshot of the Survey tab in planning mode: the demo walls and virtual APs and the
+    PREDICTION they give, once it has been calculated."""
+    tab = win.survey_tab
+    win.tabs.setCurrentIndex(TAB_NAMES.index("survey"))
+    tab.show_map()
+    if not tab.set_planning(True):
+        sys.stderr.write("Planning mode could not be started.\n")
+        return False
+    planner = tab.planner
+    try:
+        planner._select(None, 0)
+        end = time.monotonic() + RESULTS_WAIT_S
+        while planner.state.prediction is None and time.monotonic() < end:
+            if planner._debounce.isActive():  # what the timer would do after its delay
+                planner._debounce.stop()
+                planner.start()
+            app.processEvents()
+            planner.poll()
+            time.sleep(0.01)
+        if planner.state.prediction is None:
+            sys.stderr.write("The prediction did not finish for the screenshot.\n")
+            return False
+        app.processEvents()
+        if not win.grab().save(str(path), "PNG"):
+            sys.stderr.write(f"Could not write {path}\n")
+            return False
+        return True
+    finally:
+        tab.set_planning(False)
+
+
 def render_screenshots(outdir: Path | str) -> int:
     """Render every tab from demo data to PNG, in light and dark, plus the survey results page
     and the comparison of the demo walk with a second one. Returns an exit code."""
@@ -1063,6 +1095,9 @@ def render_screenshots(outdir: Path | str) -> int:
                 return 1
             path = out / f"survey-compare-{scheme}.png"
             if not _grab_compare(win, app, path):
+                return 1
+            path = out / f"survey-plan-{scheme}.png"
+            if not _grab_plan(win, app, path):
                 return 1
         info = f"style: {app.style().name()}\nplatform: {app.platformName()}\n"
         (out / "info.txt").write_text(info, encoding="utf-8")

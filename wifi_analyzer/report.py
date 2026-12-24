@@ -37,10 +37,13 @@ from PySide6.QtGui import (
 from . import __version__, parse
 from . import analysis as an
 from . import heatmap as hm
+from . import predict as pr
 from . import survey_aps as sa
 from . import survey_compare as sc
 from . import survey_model as sm
+from .predict_runner import PredictResult
 from .survey_compare_view import render_ap_image, render_diff_image
+from .survey_plan_view import render_prediction_image
 from .survey_view import coverage_mask, nice_length, render_map_image
 
 MARGIN = 40.0
@@ -58,7 +61,8 @@ PRIVACY_NOTE = (
     "when you create the report."
 )
 MASK_NOTE = (
-    "Network names (SSIDs), addresses (BSSIDs) and AP names are masked in this report. "
+    "Network names (SSIDs), addresses (BSSIDs) and AP names (virtual APs included) are masked in "
+    "this report. "
     "Not masked: any text inside the floor-plan picture, the times of the points and the "
     "size of the plan."
 )
@@ -95,6 +99,11 @@ LIMITS = (
     "A comparison needs two walks of the same plan. Differences within a few dB are "
     "measurement noise and are shown as unchanged; the walks are not repeated measurements of "
     "one thing, so a change may also come from the surveyor, the device or the time of day.",
+    "Predicted coverage, where the report has it, is a PREDICTION from a planning model, not a "
+    "measurement. Its wall losses and exponent are planning estimates that published sources "
+    "disagree on widely, and the error shown against the walk describes that walk only. A "
+    "virtual AP is matched to a measured radio as this program groups radios (the assumption "
+    "above), so two radios it cannot tell apart are one.",
     "This program has not been compared with a calibrated survey tool, and its survey has "
     "not yet been run on real hardware at a real site. Treat the results as indicative.",
 )
@@ -363,7 +372,7 @@ class _Doc:
         else:
             self.p.drawLine(QPointF(x + 0.25 * s, y + 0.5 * s), QPointF(x + 0.75 * s, y + 0.5 * s))
 
-    def legend(self, spec: hm.LayerSpec) -> None:
+    def legend(self, spec: hm.LayerSpec, note: str | None = None) -> None:
         """Band swatches (the colour the map shows, then the hatch for failing bands) and the
         two keys the map needs: unpainted areas and the rings."""
         labels = hm.band_labels(spec)
@@ -381,6 +390,9 @@ class _Doc:
             self.p.drawRect(box)
             self.draw(box.left(), top + 13, sw_w - 4, label, 7.5)
         self.y = top + 26
+        if note is not None:  # a legend that is not about measured points (a prediction)
+            self.para(f"Hatched: below {spec.level_dbm} dBm. " + note, 7.5, color=MUTED)
+            return
         note = "Numbers are measured points. A white area has no measurement within the radius."
         if hm.LAYERS[spec.kind].signal:
             note = f"Hatched: below {spec.level_dbm} dBm. " + note
@@ -787,6 +799,159 @@ def _positions_section(d: _Doc, a: an.Analysis, plan_image: QImage | None, mask:
         _section_positions(d, a, plan_image, mask)
 
 
+MAX_ERROR_ROWS = 40  # the largest prediction errors listed in the report; the summary has all
+
+
+def _section_prediction(
+    d: _Doc, a: an.Analysis, result: PredictResult | None, plan_image: QImage | None, mask: Masker
+) -> None:
+    """The planning prediction. It is a PREDICTION and says so in its heading, its text and
+    on every picture; it is kept apart from the measured results above and takes no part in
+    their verdicts. Virtual AP names are the user's own; masking replaces them by numbers, and
+    no BSSID is printed (a matched radio is named by its inventory number)."""
+    if result is None:
+        return
+    inp, points = result.token[0], result.token[1]
+    s = a.snapshot
+    if points != tuple(s.points):
+        raise ReportError("The prediction does not match the survey. Save the report again.")
+    ps = sm.Survey(
+        s.plan,
+        s.scale,
+        list(s.points),
+        s.level_dbm,
+        s.radius_m,
+        walls=list(inp.walls),
+        virtual_aps=list(inp.aps),
+        wall_losses=dict(inp.losses),
+        exponent_n=inp.exponent_n,
+    )
+    d.heading("Predicted coverage (planning)")
+    d.para(pr.BANNER.upper() + ".", 11, bold=True)
+    d.para(
+        "Everything in this section comes from a planning model and the walls and virtual APs "
+        "that were drawn, not from the walk. It takes no part in the pass or fail results "
+        "above. " + pr.LIMITS_TEXT,
+        8.5,
+    )
+    d.para(pr.MODEL_TEXT, 8.5, color=MUTED)
+    d.para(f"Distance exponent used: N = {inp.exponent_n:g}. " + pr.EXPONENT_NOTE, 8.5, color=MUTED)
+    names = {b: e for e in a.inventory for b in e.bssids}
+    ppm = s.scale.px_per_m or 1.0
+    rows = []
+    for i, ap in enumerate(inp.aps, start=1):
+        radio = "-"
+        if ap.match_bssid is not None:
+            e = names.get(ap.match_bssid)
+            radio = f"AP {e.number}" if e is not None else "not in the inventory"
+        rows.append(
+            [
+                str(i),
+                f"masked ({i})" if mask.on else ap.name,
+                ap.band,
+                f"{ap.eirp_dbm:g} dBm",
+                f"{_length(s, ap.x / ppm)}, {_length(s, ap.y / ppm)}",
+                radio,
+            ]
+        )
+    d.heading("Virtual APs", 11)
+    d.table(
+        [("#", 0.8), ("Name", 3.0), ("Band", 1.4), ("EIRP", 1.4), ("From top left", 3.4),
+         ("Matched to", 2.2)],
+        rows,
+        8,
+    )  # fmt: skip
+    groups: dict[tuple[str, float], int] = {}
+    for w, db in zip(inp.walls, inp.wall_dbs, strict=True):
+        groups[(w.material, db)] = groups.get((w.material, db), 0) + 1
+    d.heading("Walls", 11)
+    if groups:
+        d.table(
+            [("Material", 3.0), ("Loss (planning estimate)", 3.0), ("Walls", 1.4)],
+            [[m, f"{db:g} dB", str(n)] for (m, db), n in sorted(groups.items())],
+            8,
+        )
+    else:
+        d.para("No walls were drawn, so nothing but distance lowers the prediction.", 8.5)
+    d.para(sm.WALL_LOSS_NOTE, 8, color=MUTED)
+    for kind in (pr.PREDICT_STRONGEST, pr.PREDICT_SECOND):
+        aspect = s.plan.width / s.plan.height
+        d.ensure(min(d.cw, MAP_MAX_HEIGHT * aspect) / aspect + 135)
+        d.heading(f"Map: {pr.PREDICT_TITLES[kind]} ({pr.BANNER})", 11)
+        px = round(min(d.cw, 600) * MAP_PIXELS_PER_POINT)
+        image = render_prediction_image(
+            ps, plan_image, result.prediction, kind, px, result.walk, numbers_only=mask.on
+        )
+        d.picture(image, MAP_MAX_HEIGHT, s)
+        cell = result.prediction.cell_px / ppm
+        d.legend(
+            hm.LayerSpec(hm.STRONGEST, level_dbm=s.level_dbm),
+            f"PREDICTION, not a measurement. Each cell is {_length(s, cell)} and shows the "
+            "model's value at its centre. Walls are lines with their loss written beside "
+            "them; squares are virtual APs. Small rings carry the error (predicted minus "
+            "measured) where a virtual AP is matched to a measured radio.",
+        )
+    _prediction_error_table(d, result, mask, inp)
+
+
+def _prediction_error_table(
+    d: _Doc, result: PredictResult, mask: Masker, inp: pr.PlanInput
+) -> None:
+    walk = result.walk
+    d.heading("Prediction against the measured walk", 11)
+    d.para(pr.summary_text(walk), 8.5)
+    if walk.summary is None:
+        return
+    rows = []
+    for i, sm_ in walk.per_ap:
+        ap = inp.aps[i]
+        rows.append(
+            [
+                f"masked ({i + 1})" if mask.on else ap.name,
+                str(sm_.n),
+                f"{sm_.bias_db:+.1f} dB",
+                f"{sm_.mae_db:.1f} dB",
+                f"{sm_.rmse_db:.1f} dB",
+                f"{sm_.worst_under_db:+.1f} to {sm_.worst_over_db:+.1f} dB",
+            ]
+        )
+    d.table(
+        [("Virtual AP", 3.0), ("Points", 1.2), ("Mean", 1.6), ("Typical", 1.6), ("RMS", 1.6),
+         ("Range", 3.0)],
+        rows,
+        8,
+    )  # fmt: skip
+    shown = sorted(walk.entries, key=lambda e: (-abs(e.error_db), e.point, e.ap))[:MAX_ERROR_ROWS]
+    d.para(
+        f"The {len(shown)} largest errors of {len(walk.entries)} are listed (the summary "
+        "above counts all of them). Point numbers are those of the maps above.",
+        8,
+        color=MUTED,
+    )
+    d.table(
+        [("Point", 1.0), ("Virtual AP", 3.0), ("Measured", 1.8), ("Predicted", 1.8),
+         ("Error", 1.8)],
+        [
+            [
+                str(e.point + 1),
+                f"masked ({e.ap + 1})" if mask.on else inp.aps[e.ap].name,
+                f"{e.measured_dbm} dBm",
+                f"{e.predicted_dbm:.0f} dBm",
+                f"{e.error_db:+.1f} dB",
+            ]
+            for e in sorted(shown, key=lambda e: (e.point, e.ap))
+        ],
+        8,
+    )  # fmt: skip
+
+
+def _prediction_section(
+    d: _Doc, a: an.Analysis, result: PredictResult | None, plan_image: QImage | None, mask: Masker
+) -> None:
+    if a.checks:
+        _section_prediction(d, a, result, plan_image, mask)
+
+
 def _section_inventory(d: _Doc, a: an.Analysis, mask: Masker) -> None:
     d.heading("Access point inventory")
     if not a.inventory:
@@ -847,6 +1012,7 @@ def _render(
     capture: list[str] | None,
     progress: Callable[[str], None] | None,
     comparison: sc.Comparison | None = None,
+    prediction: PredictResult | None = None,
 ) -> int:
     s = a.snapshot
     now = o.now if o.now is not None else datetime.now(UTC).timestamp()
@@ -870,6 +1036,7 @@ def _render(
             ("title", lambda: _section_title(d, a, o, now)),
             ("results", lambda: _section_results(d, a)),
             ("comparison", lambda: _compare_section(d, a, comparison, plan_image)),
+            ("prediction", lambda: _prediction_section(d, a, prediction, plan_image, mask)),
             ("settings", lambda: _section_settings(d, a)),
             ("findings", lambda: _section_findings(d, a)),
             ("maps", lambda: _section_maps(d, a, plan_image)),
@@ -893,11 +1060,13 @@ def write_pdf(
     capture: list[str] | None = None,
     progress: Callable[[str], None] | None = None,
     comparison: sc.Comparison | None = None,
+    prediction: PredictResult | None = None,
 ) -> int:
     """Write the report and return its page count. Raises ReportError. Needs a Qt application
     object (the program has one). `capture`, if given, receives every string that was drawn.
     `comparison`, if given, adds the comparison section; it must be for the survey the
-    analysis is of (the caller checks that)."""
+    analysis is of (the caller checks that). `prediction`, if given, adds the planning section,
+    clearly marked as a prediction; it must have been calculated from this survey's points."""
     if QGuiApplication.instance() is None:
         raise ReportError("The report needs the Qt application to be running.")
     target = Path(path)
@@ -907,7 +1076,7 @@ def write_pdf(
         fd, tmp_name = tempfile.mkstemp(prefix=target.name + ".", suffix=".tmp", dir=target.parent)
         os.close(fd)
         tmp = Path(tmp_name)
-        pages = _render(str(tmp), a, options, capture, progress, comparison)
+        pages = _render(str(tmp), a, options, capture, progress, comparison, prediction)
         with tmp.open("rb") as fh:
             head = fh.read(5)
         if head != b"%PDF-":

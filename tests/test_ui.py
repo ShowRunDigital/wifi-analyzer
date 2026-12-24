@@ -613,6 +613,7 @@ class ScreenshotTests(unittest.TestCase):
                     "survey",
                     "survey-results",
                     "survey-compare",
+                    "survey-plan",
                 )
                 for scheme in ("light", "dark")
             )
@@ -626,6 +627,7 @@ class ScreenshotTests(unittest.TestCase):
                 "survey",
                 "survey-results",
                 "survey-compare",
+                "survey-plan",
             ):
                 self.assertNotEqual(
                     (Path(d) / f"{tab}-light.png").read_bytes(),
@@ -637,7 +639,7 @@ class ScreenshotTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="wifi-shots-") as d:
             target = Path(d) / "sub" / "dir"
             self.assertEqual(ui.render_screenshots(target), 0)
-            self.assertEqual(len(list(target.glob("*.png"))), 12)
+            self.assertEqual(len(list(target.glob("*.png"))), 14)
 
 
 if __name__ == "__main__":

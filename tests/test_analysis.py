@@ -473,6 +473,12 @@ class TokenAndSnapshot(unittest.TestCase):
         self.assertGreaterEqual(len(a.inventory), 4)
 
 
+def drop_planning(doc):
+    """An older schema has none of the planning fields (schema 4)."""
+    for key in ("walls", "virtual_aps", "wall_losses", "exponent_n"):
+        doc.pop(key, None)
+
+
 class FileSchemaTests(unittest.TestCase):
     def sample(self):
         s = survey(good_point(5, 5), req=sm.PRESETS[sm.PROFILE_SCANNERS])
@@ -491,6 +497,7 @@ class FileSchemaTests(unittest.TestCase):
         doc = json.loads(survey_file.dumps(self.sample()))
         doc["schema"] = 1
         del doc["requirement"], doc["ap_names"], doc["ap_positions"]
+        drop_planning(doc)
         doc["level_dbm"] = -71
         back = survey_file.loads(json.dumps(doc))
         self.assertEqual(back.requirement.profile, "Custom")
@@ -509,6 +516,7 @@ class FileSchemaTests(unittest.TestCase):
         doc = json.loads(survey_file.dumps(s))
         doc["schema"] = 1
         del doc["requirement"], doc["ap_names"], doc["ap_positions"]
+        drop_planning(doc)
         back = survey_file.loads(json.dumps(doc))
         self.assertEqual(back.points, s.points)
         self.assertEqual(back.level_dbm, s.level_dbm)

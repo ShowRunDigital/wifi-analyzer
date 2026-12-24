@@ -12,7 +12,7 @@ from unittest import mock
 
 from PySide6.QtWidgets import QCheckBox, QComboBox, QPushButton, QSpinBox
 
-from qt_env import ensure_app
+from qt_env import ensure_app, wait_prediction
 from test_survey_ui import FakePrompts, FakeScanner
 from wifi_analyzer import analysis as an
 from wifi_analyzer import heatmap as hm
@@ -55,6 +55,7 @@ def wait_results(tab, safety=SAFETY_S):
         if not panel.busy and panel._thread is not None and not panel._thread.is_alive():
             panel.poll()
             if not panel.busy:
+                wait_prediction(tab)  # a report also waits for the planning prediction
                 return
         time.sleep(0.002)
     raise AssertionError("the results did not finish")
@@ -97,6 +98,8 @@ class ShowResultsTests(ResultsCase):
         doc = json.loads(survey_file.dumps(syn.demo_survey()))
         doc["schema"] = 1
         del doc["requirement"], doc["ap_names"], doc["ap_positions"]
+        for key in ("walls", "virtual_aps", "wall_losses", "exponent_n"):
+            del doc[key]  # schema 4
         doc["level_dbm"] = -71
         path = self.dir / "old.wfsurvey"
         path.write_text(json.dumps(doc), encoding="utf-8")
@@ -423,7 +426,9 @@ class OutputTests(ResultsCase):
         self.assertIn("real network", r.mask_box.parent().findChildren(type(r.status))[-1].text())
         seen = []
         with mock.patch.object(
-            report, "write_pdf", side_effect=lambda path, a, options: seen.append(options) or 3
+            report,
+            "write_pdf",
+            side_effect=lambda path, a, options, **kw: seen.append(options) or 3,
         ):
             r.export_pdf(self.dir / "x.pdf")
             r.mask_box.setChecked(True)
@@ -451,7 +456,7 @@ class OutputTests(ResultsCase):
         cap = []
         real = report.write_pdf
         with mock.patch.object(
-            report, "write_pdf", side_effect=lambda p, a, o: real(p, a, o, capture=cap)
+            report, "write_pdf", side_effect=lambda p, a, o, **kw: real(p, a, o, capture=cap, **kw)
         ):
             self.assertTrue(tab.results.export_pdf(self.dir / "r.pdf"))
         self.assertTrue((self.dir / "r.pdf").read_bytes().startswith(b"%PDF-"))

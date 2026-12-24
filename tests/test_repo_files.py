@@ -20,7 +20,7 @@ def step_block(workflow: str, name: str) -> str:
 
 class RepoFilesTests(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(wifi_analyzer.__version__, "0.5.0")
+        self.assertEqual(wifi_analyzer.__version__, "0.6.0")
 
     def test_survey_files_are_git_ignored_and_the_readme_warns(self):
         lines = (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
@@ -43,6 +43,7 @@ class RepoFilesTests(unittest.TestCase):
         tabs = len(ui.TAB_NAMES) + len(ui.EXTRA_SHOTS)  # light and dark of each
         self.assertEqual(int(found[0]), 2 * tabs)
         self.assertIn("survey-compare", ui.EXTRA_SHOTS)
+        self.assertIn("survey-plan", ui.EXTRA_SHOTS)
 
     def test_guard_finds_a_step_without_the_timeout(self):
         wf = "      - name: One\n        run: x\n      - name: Two\n        timeout-minutes: 3\n"
