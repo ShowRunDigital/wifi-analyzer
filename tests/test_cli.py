@@ -93,6 +93,57 @@ class NoQtTests(unittest.TestCase):
         self.assertFalse(imports_qt("import os\nx = 'PySide6'"))
 
 
+class HeadlessTests(unittest.TestCase):
+    def check(self, platform, env, expect_set):
+        with (
+            mock.patch.object(sys, "platform", platform),
+            mock.patch.dict(os.environ, env, clear=True),
+        ):
+            changed = cli.default_to_offscreen_if_headless()
+            value = os.environ.get("QT_QPA_PLATFORM")
+        self.assertEqual(changed, expect_set)
+        self.assertEqual(value, "offscreen" if expect_set else env.get("QT_QPA_PLATFORM"))
+
+    def test_linux_without_a_display_uses_offscreen(self):
+        self.check("linux", {}, True)
+
+    def test_linux_with_a_display_is_left_alone(self):
+        self.check("linux", {"DISPLAY": ":0"}, False)
+        self.check("linux", {"WAYLAND_DISPLAY": "wayland-0"}, False)
+
+    def test_an_explicit_platform_wins(self):
+        self.check("linux", {"QT_QPA_PLATFORM": "xcb"}, False)
+
+    def test_windows_and_macos_are_left_alone(self):
+        self.check("win32", {}, False)
+        self.check("darwin", {}, False)
+
+    def test_self_test_applies_it(self):
+        with (
+            mock.patch.object(cli, "default_to_offscreen_if_headless") as hook,
+            mock.patch.object(selftest, "run", return_value=(True, ["PASS x"])),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(cli.main(["--self-test"]), 0)
+        hook.assert_called_once_with()
+
+
+class HelpAndDocsTests(unittest.TestCase):
+    def test_self_test_help_says_the_window_is_built(self):
+        text = cli.build_parser().format_help().replace("\n", " ")
+        self.assertIn("main window builds", " ".join(text.split()))
+        self.assertNotIn("no window:", text)
+
+    def test_readme_lint_commands_cover_the_tools_folder(self):
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("ruff check wifi_analyzer tests tools wifi_analyzer_app.py", readme)
+        self.assertIn("ruff format --check wifi_analyzer tests tools wifi_analyzer_app.py", readme)
+
+    def test_readme_matches_the_ci_lint_paths(self):
+        ci = (ROOT / ".github" / "workflows" / "build.yml").read_text(encoding="utf-8")
+        self.assertIn("ruff check wifi_analyzer tests tools wifi_analyzer_app.py", ci)
+
+
 class SelfTestTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

@@ -11,11 +11,16 @@ ROOT = Path(__file__).resolve().parent.parent
 ICON = ROOT / "wifi_analyzer" / "assets" / "app.ico"
 
 
+_GEN = []
+
+
 def load_generator():
-    spec = importlib.util.spec_from_file_location("make_icon", ROOT / "tools" / "make_icon.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    if not _GEN:  # one module, so the render cache is shared across tests
+        spec = importlib.util.spec_from_file_location("make_icon", ROOT / "tools" / "make_icon.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _GEN.append(module)
+    return _GEN[0]
 
 
 def entries(data: bytes) -> list[tuple[int, bytes]]:
@@ -39,7 +44,33 @@ class IconFileTests(unittest.TestCase):
             self.assertEqual(struct.unpack(">II", png[16:24]), (width, width))
 
     def test_committed_icon_matches_the_generator(self):
-        self.assertEqual(ICON.read_bytes(), load_generator().build_ico())
+        gen = load_generator()
+        self.assertTrue(gen.same_icon(ICON.read_bytes(), gen.build_ico()))
+
+    def test_same_pixels_with_different_compression_count_as_the_same_icon(self):
+        gen = load_generator()
+        fast, best = gen.build_ico(level=1), gen.build_ico(level=9)
+        self.assertNotEqual(fast, best, "the two compression levels must give different bytes")
+        self.assertTrue(gen.same_icon(fast, best))
+
+    def test_a_changed_pixel_or_a_missing_size_is_a_different_icon(self):
+        gen = load_generator()
+        good = gen.build_ico()
+        # decode, change one raw byte, re-encode one entry's PNG with the same structure
+        images = gen.decode(good)
+        self.assertEqual(len(images), 5)
+        original = gen.render
+        try:
+            gen.render = lambda size: (
+                bytes([original(size)[0], 1]) + original(size)[2:] if size == 16 else original(size)
+            )
+            changed = gen.build_ico()
+        finally:
+            gen.render = original
+        self.assertFalse(gen.same_icon(good, changed))
+        fewer = good[:4] + struct.pack("<H", 4) + good[6:]
+        self.assertFalse(gen.same_icon(good, fewer))
+        self.assertFalse(gen.same_icon(good, b"stale"))
 
     def test_small_sizes_are_not_blank(self):
         gen = load_generator()

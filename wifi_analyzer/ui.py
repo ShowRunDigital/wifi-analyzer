@@ -147,7 +147,7 @@ class NetworkModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.TextAlignmentRole and col.numeric:
             return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         if role == Qt.ItemDataRole.ToolTipRole and col.id == "ssid":
-            return f"{rec.ssid}\n{rec.bssid}"
+            return theme.tooltip_text(f"{rec.ssid}\n{rec.bssid}")
         return None
 
     def sort(self, column: int, order: Qt.SortOrder = Qt.SortOrder.AscendingOrder) -> None:
@@ -204,6 +204,7 @@ class SignalDelegate(QStyledItemDelegate):
 # ----------------------------------------------------------------------- small widgets
 def _label(text: str = "", scale: float = 1.0, bold: bool = False, muted: bool = False) -> QLabel:
     label = QLabel(text)
+    label.setTextFormat(Qt.TextFormat.PlainText)  # SSIDs and errors are never markup
     font = QFont(label.font())
     if scale != 1.0:
         font.setPointSizeF(font.pointSizeF() * scale)
@@ -331,6 +332,7 @@ class Banner(QFrame):
         row.setContentsMargins(2 * GRID, GRID, 2 * GRID, GRID)
         row.setSpacing(2 * GRID)
         self.text = QLabel()
+        self.text.setTextFormat(Qt.TextFormat.PlainText)
         self.text.setWordWrap(True)
         self.text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.button = QPushButton("Open Location settings")
@@ -386,6 +388,7 @@ class MainWindow(QMainWindow):
         self._q: queue.Queue[tuple] = queue.Queue()
         self._stop = threading.Event()
         self._scan_now = threading.Event()
+        self._threads: list[threading.Thread] = []
 
         self.setWindowTitle("Wi-Fi Analyzer" + (" - DEMO (synthetic data)" if demo else ""))
         self.setWindowIcon(load_icon())
@@ -397,7 +400,9 @@ class MainWindow(QMainWindow):
         self._timer.timeout.connect(self._drain)
         if autostart:
             for target in (self._scan_loop, self._conn_loop):
-                threading.Thread(target=target, daemon=True).start()
+                thread = threading.Thread(target=target, daemon=True)
+                thread.start()
+                self._threads.append(thread)
             self._timer.start()
 
     # ------------------------------------------------------------------ layout
@@ -431,6 +436,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
 
         self.status_label = QLabel("Starting...")
+        self.status_label.setTextFormat(Qt.TextFormat.PlainText)
         self.statusBar().addWidget(self.status_label, 1)
         self.statusBar().addPermanentWidget(
             _label(("Demo data  |  " if self.demo else "") + f"v{__version__}", muted=True)
@@ -442,6 +448,7 @@ class MainWindow(QMainWindow):
         row.setContentsMargins(2 * GRID, 3 * GRID // 2, 2 * GRID, 3 * GRID // 2)
         row.setSpacing(2 * GRID)
         logo = QLabel()
+        logo.setTextFormat(Qt.TextFormat.PlainText)
         logo.setPixmap(load_icon().pixmap(4 * GRID, 4 * GRID))
         row.addWidget(logo)
         titles = QVBoxLayout()
@@ -739,9 +746,15 @@ class MainWindow(QMainWindow):
         try:
             writer(path)
         except OSError as exc:
-            QMessageBox.critical(
-                self, "Export failed", f"Could not save the file: {exc.strerror or exc}"
+            box = QMessageBox(
+                QMessageBox.Icon.Critical,
+                "Export failed",
+                f"Could not save the file: {exc.strerror or exc}",
+                QMessageBox.StandardButton.Ok,
+                self,
             )
+            box.setTextFormat(Qt.TextFormat.PlainText)
+            box.exec()
         else:
             self.set_status(f"Saved {path}")
 
@@ -779,11 +792,11 @@ def load_icon() -> QIcon:
 def get_app() -> QApplication:
     app = QApplication.instance()
     if app is None:
+        set_app_user_model_id()  # must come before the first window exists
         app = QApplication(sys.argv[:1])
         app.setApplicationName("Wi-Fi Analyzer")
         app.setApplicationVersion(__version__)
         app.setWindowIcon(load_icon())
-    assert isinstance(app, QApplication)
     return app
 
 
@@ -810,7 +823,6 @@ def apply_scheme(app: QApplication, scheme: str) -> None:
 
 
 def run(source: Any, demo: bool = False) -> int:
-    set_app_user_model_id()
     app = get_app()
     win = MainWindow(source, demo=demo)
     sys.excepthook = win._on_callback_exception
@@ -830,7 +842,6 @@ def render_screenshots(outdir: Path | str) -> int:
     """Render every tab from demo data to PNG, in light and dark. Returns an exit code."""
     out = Path(outdir)
     out.mkdir(parents=True, exist_ok=True)
-    set_app_user_model_id()
     app = get_app()
     clock = _FakeClock()
     now = clock.t

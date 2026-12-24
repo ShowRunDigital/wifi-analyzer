@@ -81,12 +81,17 @@ Python 3.12 or later. The only run-time dependency is `PySide6-Essentials`
 python -m pip install PySide6-Essentials==6.12.1
 QT_QPA_PLATFORM=offscreen python -B -m unittest discover -s tests
 python -B -m wifi_analyzer --self-test
-ruff check wifi_analyzer tests wifi_analyzer_app.py
-ruff format --check wifi_analyzer tests wifi_analyzer_app.py
+ruff check wifi_analyzer tests tools wifi_analyzer_app.py
+ruff format --check wifi_analyzer tests tools wifi_analyzer_app.py
 python -m wifi_analyzer --demo
 python -m wifi_analyzer --screenshots out    # PNGs of every tab
 python tools/make_icon.py --check            # the committed icon matches its generator
 ```
+
+`--self-test` builds the main window (without showing it), so it needs a Qt platform. On
+Linux with no display (`DISPLAY` and `WAYLAND_DISPLAY` unset) and no `QT_QPA_PLATFORM`, it
+switches to Qt's offscreen platform by itself; `--demo` and `--screenshots` do not, so set
+`QT_QPA_PLATFORM=offscreen` yourself there.
 
 On Windows PowerShell set the platform with `$env:QT_QPA_PLATFORM = 'offscreen'`
 (and `QT_QPA_FONTDIR=C:\Windows\Fonts`) for tests and offscreen screenshots.

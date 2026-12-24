@@ -12,6 +12,7 @@ running it twice gives the same bytes.
 from __future__ import annotations
 
 import argparse
+import functools
 import math
 import struct
 import sys
@@ -82,6 +83,7 @@ def _sample(x: float, y: float, size: int) -> tuple[float, float, float, float]:
     return (r / 255, g / 255, b / 255, 1.0)
 
 
+@functools.cache
 def render(size: int) -> bytes:
     """RGBA bytes, size x size, 4x4 supersampled."""
     ss = 4
@@ -115,7 +117,7 @@ def render(size: int) -> bytes:
     return bytes(rows)
 
 
-def png(size: int) -> bytes:
+def png(size: int, level: int = 9) -> bytes:
     def chunk(kind: bytes, data: bytes) -> bytes:
         body = kind + data
         return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
@@ -124,13 +126,13 @@ def png(size: int) -> bytes:
     return (
         b"\x89PNG\r\n\x1a\n"
         + chunk(b"IHDR", header)
-        + chunk(b"IDAT", zlib.compress(render(size), 9))
+        + chunk(b"IDAT", zlib.compress(render(size), level))
         + chunk(b"IEND", b"")
     )
 
 
-def build_ico() -> bytes:
-    images = [(s, png(s)) for s in SIZES]
+def build_ico(level: int = 9) -> bytes:
+    images = [(s, png(s, level)) for s in SIZES]
     out = bytearray(struct.pack("<HHH", 0, 1, len(images)))
     offset = 6 + 16 * len(images)
     for size, data in images:
@@ -140,6 +142,51 @@ def build_ico() -> bytes:
     for _size, data in images:
         out += data
     return bytes(out)
+
+
+def decode(data: bytes) -> list[tuple[tuple[int, ...], tuple[int, ...], bytes]]:
+    """Per image: (directory fields), (PNG header fields), raw decompressed pixel rows.
+
+    Leaves out what depends on the compressor (compressed sizes, offsets, zlib bytes), so two
+    icons that look identical compare equal on any zlib build. Raises ValueError if the
+    data is not an ICO of PNG images.
+    """
+    try:
+        reserved, kind, count = struct.unpack("<HHH", data[:6])
+        if (reserved, kind) != (0, 1):
+            raise ValueError("not an ICO file")
+        images = []
+        for i in range(count):
+            w, h, colors, res, planes, bpp, size, offset = struct.unpack(
+                "<BBBBHHII", data[6 + 16 * i : 22 + 16 * i]
+            )
+            png_bytes = data[offset : offset + size]
+            if len(png_bytes) != size or not png_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+                raise ValueError("entry is not a PNG")
+            pos, header, idat = 8, (), b""
+            while pos < len(png_bytes):
+                (length,) = struct.unpack(">I", png_bytes[pos : pos + 4])
+                kind_ = png_bytes[pos + 4 : pos + 8]
+                body = png_bytes[pos + 8 : pos + 8 + length]
+                if kind_ == b"IHDR":
+                    header = struct.unpack(">IIBBBBB", body)
+                elif kind_ == b"IDAT":
+                    idat += body
+                pos += 12 + length
+            images.append(((w, h, colors, res, planes, bpp), header, zlib.decompress(idat)))
+        return images
+    except (struct.error, zlib.error) as exc:
+        raise ValueError(f"unreadable icon: {exc}") from exc
+
+
+def same_icon(a: bytes, b: bytes) -> bool:
+    """True if both files hold the same images (structure and decoded pixels)."""
+    if a == b:
+        return True
+    try:
+        return decode(a) == decode(b)
+    except ValueError:
+        return False
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -152,12 +199,12 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     data = build_ico()
     if args.check:
-        if not args.out.exists() or args.out.read_bytes() != data:
+        if not args.out.exists() or not same_icon(args.out.read_bytes(), data):
             print(f"{args.out} is out of date; run tools/make_icon.py", file=sys.stderr)
             return 1
         print("icon is up to date")
         return 0
-    if args.out.exists() and args.out.read_bytes() == data:
+    if args.out.exists() and same_icon(args.out.read_bytes(), data):
         print("nothing to do: icon is up to date")
         return 0
     if args.dry_run:

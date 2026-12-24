@@ -7,6 +7,7 @@ palette from the dataviz reference (light and dark steps of the same eight hues)
 
 from __future__ import annotations
 
+import html
 from dataclasses import dataclass
 
 from PySide6.QtCore import Qt
@@ -50,6 +51,17 @@ class Colors:
     line: QColor  # the signal line
     roam: QColor
     accent: QColor
+
+
+def tooltip_text(text: str) -> str:
+    """Tooltip markup that displays `text` exactly as given.
+
+    Qt shows a tooltip as rich text when it looks like markup, so text from the air (an SSID
+    such as "<h1>x</h1>") must be escaped. The span makes the result rich text every time, so
+    even text that Qt would not detect as markup (an entity such as "&amp;") is shown as is.
+    """
+    escaped = html.escape(text, quote=True).replace("\n", "<br>")
+    return f"<span style='white-space:pre-wrap'>{escaped}</span>"
 
 
 def mix(a: QColor, b: QColor, t: float) -> QColor:

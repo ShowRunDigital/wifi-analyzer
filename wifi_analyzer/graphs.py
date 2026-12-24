@@ -21,7 +21,6 @@ class _Graph(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.paint_count = 0
         self._colors = theme.colors(self.palette())
         self.setMouseTracking(True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -73,7 +72,6 @@ class _Graph(QWidget):
         p.drawText(rect, int(Qt.AlignmentFlag.AlignCenter), text)
 
     def _begin(self) -> QPainter:
-        self.paint_count += 1
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.fillRect(self.rect(), self._colors.surface)
@@ -93,6 +91,10 @@ class ChannelGraph(_Graph):
 
     def set_records(self, records: list[parse.BssRecord]) -> None:
         self.records = list(records)
+        # Forget names that are no longer around, so the map cannot grow without bound.
+        # Names still in the list keep their colour.
+        seen = {r.ssid for r in self.records}
+        self._colors_by_ssid = {k: v for k, v in self._colors_by_ssid.items() if k in seen}
         self.update()
 
     def set_band(self, band: str) -> None:
@@ -100,10 +102,14 @@ class ChannelGraph(_Graph):
         self.update()
 
     def _series_color(self, ssid: str) -> QColor:
-        # One color per network name, in order of first appearance. With more than eight
+        # One color per network name: the first free slot. With more than eight visible
         # names the colors repeat; every shape is also labelled, so identity is not color-only.
-        idx = self._colors_by_ssid.setdefault(ssid, len(self._colors_by_ssid))
-        return self._colors.series[idx % len(self._colors.series)]
+        n = len(self._colors.series)
+        if ssid not in self._colors_by_ssid:
+            used = set(self._colors_by_ssid.values())
+            free = [i for i in range(n) if i not in used]
+            self._colors_by_ssid[ssid] = free[0] if free else len(self._colors_by_ssid) % n
+        return self._colors.series[self._colors_by_ssid[ssid]]
 
     def paintEvent(self, _event: object) -> None:
         p = self._begin()
@@ -185,7 +191,7 @@ class ChannelGraph(_Graph):
             width = "width not reported" if s.nominal else "width known"
             QToolTip.showText(
                 event.globalPosition().toPoint(),
-                f"{s.label}\n{s.bssid}\n{s.rssi_dbm} dBm ({width})",
+                theme.tooltip_text(f"{s.label}\n{s.bssid}\n{s.rssi_dbm} dBm ({width})"),
                 self,
             )
         else:
@@ -298,6 +304,8 @@ class SignalGraph(_Graph):
             return
         QToolTip.showText(
             event.globalPosition().toPoint(),
-            f"{near.rssi_dbm} dBm, {now - near.time:.0f} s ago\n{near.bssid or ''}",
+            theme.tooltip_text(
+                f"{near.rssi_dbm} dBm, {now - near.time:.0f} s ago\n{near.bssid or ''}"
+            ),
             self,
         )

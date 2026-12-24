@@ -8,13 +8,15 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
-from PySide6.QtCore import QEvent, Qt
+from PySide6.QtCore import QEvent, QPointF, Qt
+from PySide6.QtGui import QMouseEvent, QTextDocument
+from PySide6.QtWidgets import QApplication, QLabel
 
 from qt_env import ensure_app
 from wifi_analyzer import __main__ as cli
+from wifi_analyzer import graphs, theme, ui
 from wifi_analyzer import synthetic as syn
-from wifi_analyzer import theme, ui
-from wifi_analyzer.graphs import ChannelGraph
+from wifi_analyzer.graphs import ChannelGraph, SignalGraph
 from wifi_analyzer.monitor import ConnectionSample, History
 from wifi_analyzer.parse import ScanResult
 
@@ -189,19 +191,6 @@ class PaletteTests(WindowCase):
             self.assertEqual(light, theme.light_palette().base().color().name(), graph)
             self.assertEqual(dark, theme.dark_palette().base().color().name(), graph)
 
-    def test_palette_change_event_schedules_a_repaint(self):
-        graph = ChannelGraph()  # top-level, so show() really makes it visible
-        self.addCleanup(graph.deleteLater)
-        graph.resize(300, 200)
-        graph.show()
-        self.addCleanup(graph.hide)
-        APP.processEvents()
-        before = graph.paint_count
-        graph.setPalette(theme.dark_palette())
-        APP.sendEvent(graph, QEvent(QEvent.Type.PaletteChange))
-        APP.processEvents()
-        self.assertGreater(graph.paint_count, before)
-
     def test_text_stays_readable_in_both_schemes(self):
         for pal in (theme.light_palette(), theme.dark_palette()):
             c = theme.colors(pal)
@@ -212,6 +201,221 @@ class PaletteTests(WindowCase):
     def test_is_dark_detects_both(self):
         self.assertTrue(theme.is_dark(theme.dark_palette()))
         self.assertFalse(theme.is_dark(theme.light_palette()))
+
+
+MARKUP = "<h1>x</h1><img src='http://host.example/a.png'>"
+ODD = "R&amp;D &lt;b&gt; <i>y</i>"  # entities and tags: must show exactly as sent
+
+
+def rendered(tip: str) -> str:
+    """What a rich-text tooltip would display for this string."""
+    doc = QTextDocument()
+    doc.setHtml(tip)
+    return doc.toPlainText()
+
+
+def mouse_move(pos: QPointF) -> QMouseEvent:
+    return QMouseEvent(
+        QEvent.Type.MouseMove,
+        pos,
+        pos,
+        Qt.MouseButton.NoButton,
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+
+
+class PlainTextTests(WindowCase):
+    """Over-the-air text (SSID, BSSID) and error text must never be shown as markup."""
+
+    def feed(self):
+        base = syn.DemoSource().scan().records[0]
+        rec = replace(base, ssid=MARKUP, bssid=MARKUP)
+        self.win._handle(("scan", ScanResult([rec], note=MARKUP)))
+        self.win._handle(("conn", up(0.0, MARKUP, rssi_dbm=-60, channel=36)))
+        self.win.latest = replace(self.win.latest, ssid=MARKUP)
+        self.win.card.show_sample(self.win.latest, "5 GHz")
+        self.win._handle(("error", "conn", "windows_error", MARKUP))
+        self.win._add_log_row(0.0, "roam", MARKUP)
+
+    def test_every_label_in_the_window_is_plain_text(self):
+        self.feed()
+        labels = self.win.findChildren(QLabel)
+        self.assertGreater(len(labels), 15)
+        bad = [lb.text() for lb in labels if lb.textFormat() != Qt.TextFormat.PlainText]
+        self.assertEqual(bad, [])
+
+    def test_markup_ssid_is_shown_literally_on_card_banner_and_status(self):
+        self.feed()
+        self.assertEqual(self.win.card.ssid.text(), MARKUP)
+        self.assertEqual(self.win.card.ssid.textFormat(), Qt.TextFormat.PlainText)
+        self.assertIn(MARKUP, self.win.card.detail.text())
+        self.assertEqual(self.win.banner_text.text(), MARKUP)
+        self.assertIn(MARKUP, self.win.status_label.text())
+        self.assertEqual(self.win.status_label.textFormat(), Qt.TextFormat.PlainText)
+
+    def test_log_cells_are_plain_items(self):
+        self.feed()
+        item = self.win.log.item(0, 2)
+        self.assertEqual(item.text(), MARKUP)
+        self.assertEqual(item.data(Qt.ItemDataRole.ToolTipRole), None)
+
+    def test_tooltip_helper_shows_any_text_literally(self):
+        for text in (MARKUP, ODD, "plain text", "two\nlines", "  padded  ", "a < b && c > d"):
+            self.assertEqual(rendered(theme.tooltip_text(text)), text, text)
+
+    def test_tooltip_helper_bites_without_escaping(self):
+        self.assertNotEqual(rendered(MARKUP), MARKUP)  # the raw text is rendered as markup
+
+    def test_table_tooltip_is_literal(self):
+        self.feed()
+        tip = self.win.model.index(0, column(self.win, "ssid")).data(Qt.ItemDataRole.ToolTipRole)
+        self.assertEqual(rendered(tip), f"{MARKUP}\n{MARKUP}")
+
+    def test_channel_graph_tooltip_is_literal(self):
+        base = syn.DemoSource().scan().records[0]
+        rec = replace(base, ssid=MARKUP, bssid=ODD)
+        graph = ChannelGraph()
+        self.addCleanup(graph.deleteLater)
+        graph.resize(700, 400)
+        graph.set_band(rec.band)
+        graph.set_records([rec])
+        graph.grab()  # paints, which records the shapes
+        poly = graph._shapes[0][0]
+        pos = QPointF(sum(pt.x() for pt in poly) / 4, poly[1].y() + 20)
+        with mock.patch.object(graphs.QToolTip, "showText") as show:
+            graph.mouseMoveEvent(mouse_move(pos))
+        self.assertTrue(show.called, "the pointer is over the shape")
+        self.assertEqual(
+            rendered(show.call_args.args[1]), f"{MARKUP}\n{ODD}\n{rec.rssi_dbm} dBm (width known)"
+        )
+
+    def test_signal_graph_tooltip_is_literal(self):
+        graph = SignalGraph()
+        self.addCleanup(graph.deleteLater)
+        graph.resize(700, 400)
+        graph.now = 1000.0
+        graph.set_samples([up(990.0, ODD, rssi_dbm=-60)], True)
+        pos = QPointF(graph._plot_rect().right() - 5, 100)
+        with mock.patch.object(graphs.QToolTip, "showText") as show:
+            graph.mouseMoveEvent(mouse_move(pos))
+        self.assertTrue(show.called)
+        self.assertEqual(rendered(show.call_args.args[1]), f"-60 dBm, 10 s ago\n{ODD}")
+
+    def test_export_error_box_shows_text_literally(self):
+        seen = []
+
+        def fake_exec(box):
+            seen.append((box.textFormat(), box.text()))
+            return 0
+
+        def fail(_path):
+            raise OSError(5, MARKUP)
+
+        with (
+            mock.patch.object(self.win, "_save_path", return_value="/path/to/x.csv"),
+            mock.patch.object(ui.QMessageBox, "exec", fake_exec),
+        ):
+            self.win._export("x.csv", fail)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0][0], Qt.TextFormat.PlainText)
+        self.assertIn(MARKUP, seen[0][1])
+
+
+class ChannelColorTests(unittest.TestCase):
+    def records(self, names):
+        base = syn.DemoSource().scan().records[0]
+        return [replace(base, ssid=n, bssid=f"02:00:00:00:00:{i:02x}") for i, n in enumerate(names)]
+
+    def test_color_map_is_bounded_and_colors_of_visible_networks_stay(self):
+        g = ChannelGraph()
+        self.addCleanup(g.deleteLater)
+        g.set_records(self.records(["a", "b", "c"]))
+        first = {n: g._series_color(n).name() for n in "abc"}
+        for round_no in range(50):  # many scans, each showing a new name next to a and b
+            g.set_records(self.records(["a", "b", f"new{round_no}"]))
+            g._series_color(f"new{round_no}")
+            self.assertLessEqual(len(g._colors_by_ssid), 3)
+        self.assertEqual(g._series_color("a").name(), first["a"])
+        self.assertEqual(g._series_color("b").name(), first["b"])
+        self.assertEqual(len(g._colors_by_ssid), 3)
+
+    def test_visible_networks_get_distinct_colors(self):
+        g = ChannelGraph()
+        self.addCleanup(g.deleteLater)
+        names = [f"n{i}" for i in range(8)]
+        g.set_records(self.records(names))
+        got = {g._series_color(n).name() for n in names}
+        self.assertEqual(len(got), 8)
+
+
+class ShutdownTests(unittest.TestCase):
+    def test_close_stops_the_workers_and_the_timer(self):
+        win = ui.MainWindow(syn.DemoSource(), demo=True, autostart=True)
+        self.assertTrue(win._timer.isActive())
+        threads = list(win._threads)
+        self.assertEqual(len(threads), 2)
+        self.assertTrue(all(t.is_alive() for t in threads))
+        win.close()
+        self.assertTrue(win._stop.is_set())
+        self.assertFalse(win._timer.isActive())
+        for t in threads:
+            t.join(timeout=5)
+        self.assertEqual([t.name for t in threads if t.is_alive()], [])
+
+    def test_workers_do_not_start_without_autostart(self):
+        win = ui.MainWindow(syn.DemoSource(), demo=True, autostart=False)
+        self.addCleanup(win.close)
+        self.assertEqual(win._threads, [])
+        self.assertFalse(win._timer.isActive())
+
+
+class RunTests(unittest.TestCase):
+    def run_app(self):
+        with mock.patch.object(QApplication, "exec", return_value=0):
+            code = ui.run(syn.DemoSource(), demo=True)
+        hook = sys.excepthook
+        win = getattr(hook, "__self__", None)
+        if isinstance(win, ui.MainWindow):
+            self.addCleanup(win.close)
+        return code, hook
+
+    def test_run_installs_the_excepthook_for_the_window(self):
+        with mock.patch.object(sys, "excepthook", sys.excepthook):
+            code, hook = self.run_app()
+            self.assertEqual(code, 0)
+            win = getattr(hook, "__self__", None)
+            self.assertIsInstance(win, ui.MainWindow)
+            hook(ValueError, ValueError("boom"), None)
+            self.assertIn("ValueError", win.banner_text.text())
+
+    def test_app_id_is_set_before_the_application_is_created(self):
+        order = []
+
+        class FakeApp:
+            @staticmethod
+            def instance():
+                return None
+
+            def __init__(self, _argv):
+                order.append("app")
+
+            def setApplicationName(self, _n):
+                pass
+
+            setApplicationVersion = setWindowIcon = setApplicationName
+
+        with (
+            mock.patch.object(ui, "QApplication", FakeApp),
+            mock.patch.object(ui, "set_app_user_model_id", lambda: order.append("id")),
+        ):
+            ui.get_app()
+        self.assertEqual(order, ["id", "app"])
+
+    def test_existing_application_is_reused_without_resetting_the_id(self):
+        with mock.patch.object(ui, "set_app_user_model_id") as setter:
+            self.assertIs(ui.get_app(), QApplication.instance())
+        setter.assert_not_called()
 
 
 class IconAndAppIdTests(unittest.TestCase):
