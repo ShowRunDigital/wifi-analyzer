@@ -15,8 +15,10 @@ to the circles around the points.
 from __future__ import annotations
 
 import math
+import queue
+import threading
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -25,7 +27,6 @@ from PySide6.QtGui import (
     QKeyEvent,
     QMouseEvent,
     QPainter,
-    QPainterPath,
     QPalette,
     QPen,
     QWheelEvent,
@@ -107,21 +108,35 @@ def _hatch_tile(ink: QColor) -> QImage:
     return tile
 
 
-def coverage_path(survey: sm.Survey, view_rect: QRectF) -> QPainterPath:
-    """The union of the circles (radius = the survey's radius) around the points that matter
-    for view_rect, in plan pixels. Painting is clipped to it, so no colour can extend past the
-    radius, whatever the cell size."""
-    path = QPainterPath()
-    path.setFillRule(Qt.FillRule.WindingFill)  # overlapping circles must add up, not cancel
+MASK_MAX_SIDE = 4096  # the coverage mask is at most this many pixels on its longer side
+
+
+def coverage_mask(survey: sm.Survey) -> QImage | None:
+    """A picture of the union of the circles (the survey's radius) around the points, covering
+    the whole plan (stretched over it). Painting is masked by it, so no colour can extend past
+    the radius, whatever the cell size. It is built once and cached by the view: painting
+    through a mask is fast, while clipping to thousands of circles on every paint was not.
+    The mask is at plan resolution (up to MASK_MAX_SIDE), so its edge is within a pixel or
+    two of the true circle."""
     ppm = survey.scale.px_per_m
-    if not ppm:
-        return path
+    if not ppm or not survey.points:
+        return None
+    w, h = survey.plan.width, survey.plan.height
+    f = min(1.0, MASK_MAX_SIDE / max(w, h))
+    mask = QImage(
+        max(round(w * f), 1), max(round(h * f), 1), QImage.Format.Format_ARGB32_Premultiplied
+    )
+    mask.fill(Qt.GlobalColor.transparent)
+    p = QPainter(mask)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.scale(f, f)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(255, 255, 255))
     r = survey.radius_m * ppm
-    wide = view_rect.adjusted(-r, -r, r, r)
     for pt in survey.points:
-        if wide.contains(pt.x, pt.y):
-            path.addEllipse(QPointF(pt.x, pt.y), r, r)
-    return path
+        p.drawEllipse(QPointF(pt.x, pt.y), r, r)
+    p.end()
+    return mask.convertToFormat(QImage.Format.Format_Alpha8)  # keeps the alpha channel
 
 
 class SceneStyle:
@@ -150,12 +165,6 @@ def nice_length(max_metres: float) -> float:
     return mag
 
 
-def _rect_path(rect: QRectF) -> QPainterPath:
-    path = QPainterPath()
-    path.addRect(rect)
-    return path
-
-
 def paint_scene(
     p: QPainter,
     vp: Viewport,
@@ -170,6 +179,7 @@ def paint_scene(
     selected: int | None = None,
     pending: tuple[float, float] | None = None,
     scale_marks: list[tuple[float, float]] | None = None,
+    coverage: QImage | None = None,
 ) -> None:
     plan = QRectF(0, 0, survey.plan.width, survey.plan.height)
     p.save()
@@ -197,44 +207,50 @@ def paint_scene(
     p.setPen(QPen(style.muted, 0))
     p.setBrush(Qt.BrushStyle.NoBrush)
     p.drawRect(plan)
-    coverage = QPainterPath()
-    if heat is not None and grid is not None:
-        top_left, bottom_right = vp.to_plan(0, 0), vp.to_plan(size.width(), size.height())
-        coverage = coverage_path(survey, QRectF(QPointF(*top_left), QPointF(*bottom_right)))
-        # clip to the plan and to the circles around the points: nothing past the radius
-        p.setClipPath(coverage.intersected(_rect_path(plan)))
-        extent = QRectF(0, 0, grid.cols * grid.cell_px, grid.rows * grid.cell_px)
-        p.drawImage(extent, heat[0])
-        p.setClipping(False)
     p.restore()
 
-    if heat is not None and grid is not None and heat[1] is not None:
-        # The hatch is only kept where the failing-area mask has alpha, so build the mask
-        # first (in screen space, clipped to the plan) and then keep the hatch through it.
-        mask = QImage(size, QImage.Format.Format_ARGB32_Premultiplied)
-        mask.fill(Qt.GlobalColor.transparent)
-        mp = QPainter(mask)
-        mp.translate(vp.ox, vp.oy)
-        mp.scale(vp.zoom, vp.zoom)
-        mp.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        mp.setClipPath(coverage.intersected(_rect_path(plan)))
-        mp.drawImage(QRectF(0, 0, grid.cols * grid.cell_px, grid.rows * grid.cell_px), heat[1])
-        mp.end()
-        layer = QImage(size, QImage.Format.Format_ARGB32_Premultiplied)
-        layer.fill(Qt.GlobalColor.transparent)
-        lp = QPainter(layer)
-        lp.fillRect(layer.rect(), QBrush(_hatch_tile(style.paper_ink)))
-        lp.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
-        lp.drawImage(0, 0, mask)
-        lp.end()
-        p.drawImage(0, 0, layer)
+    if heat is not None and grid is not None:
+        if coverage is None:
+            coverage = coverage_mask(survey)
+        extent = QRectF(0, 0, grid.cols * grid.cell_px, grid.rows * grid.cell_px)
+
+        def masked(image: QImage) -> QImage:
+            """`image` drawn over the plan in screen space, kept only inside the radius circles."""
+            layer = QImage(size, QImage.Format.Format_ARGB32_Premultiplied)
+            layer.fill(Qt.GlobalColor.transparent)
+            lp = QPainter(layer)
+            lp.translate(vp.ox, vp.oy)
+            lp.scale(vp.zoom, vp.zoom)
+            lp.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            lp.setClipRect(plan)
+            lp.drawImage(extent, image)
+            if coverage is not None:
+                lp.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+                lp.drawImage(plan, coverage)
+            lp.end()
+            return layer
+
+        p.drawImage(0, 0, masked(heat[0]))
+        if heat[1] is not None:
+            # The hatch is kept only where the failing-area mask has alpha.
+            hatch = QImage(size, QImage.Format.Format_ARGB32_Premultiplied)
+            hatch.fill(Qt.GlobalColor.transparent)
+            hp = QPainter(hatch)
+            hp.fillRect(hatch.rect(), QBrush(_hatch_tile(style.paper_ink)))
+            hp.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+            hp.drawImage(0, 0, masked(heat[1]))
+            hp.end()
+            p.drawImage(0, 0, hatch)
 
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     for i, pt in enumerate(survey.points):
         sx, sy = vp.to_screen(pt.x, pt.y)
-        hollow = hm.LAYERS[spec.kind].signal and values[i] <= sm.NOT_HEARD_DBM
+        known = i < len(values)  # not yet while a big heatmap is being calculated
+        hollow = known and hm.LAYERS[spec.kind].signal and values[i] <= sm.NOT_HEARD_DBM
         fill = (
-            style.paper if hollow else band_shown(hm.band_index(spec, values[i]), style.dark_paper)
+            style.paper
+            if hollow or not known
+            else band_shown(hm.band_index(spec, values[i]), style.dark_paper)
         )
         if i == selected:
             p.setPen(QPen(style.accent, 3))
@@ -360,6 +376,7 @@ class SurveyView(QWidget):
     plan_clicked = Signal(float, float)  # plan pixels
     point_clicked = Signal(int)
     hovered = Signal(object)  # (x, y) in plan pixels, or None
+    working_changed = Signal(bool)  # a heatmap is being calculated off the UI thread
 
     def __init__(self, survey: sm.Survey, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -371,6 +388,14 @@ class SurveyView(QWidget):
         self.grid: hm.HeatGrid | None = None
         self._heat: tuple[QImage, QImage | None] | None = None
         self.values: list[float] = []
+        self.working = False
+        self._gen = 0  # bumped by every refresh; older results are dropped
+        self._results: queue.Queue[tuple] = queue.Queue()
+        self._poll_timer = QTimer(self)
+        self._poll_timer.setInterval(50)
+        self._poll_timer.timeout.connect(self.poll)
+        self._cov_key: tuple | None = None
+        self._cov_img: QImage | None = None
         self.selected: int | None = None
         self.pending: tuple[float, float] | None = None
         self.scale_marks: list[tuple[float, float]] = []
@@ -428,18 +453,112 @@ class SurveyView(QWidget):
         self.refresh()
 
     def refresh(self) -> None:
-        """Recompute the heatmap (slow part) and repaint."""
+        """Recompute the heatmap and repaint. Small surveys are computed here; a big one (see
+        heatmap.estimate_work) is computed on a worker thread, with a visible working state.
+        Either way the result is exact: no point is merged, thinned or skipped."""
+        self._gen += 1
+        gen = self._gen
         s = self.survey
         ppm = s.scale.px_per_m
-        self.values = [hm.point_value(self.spec, p) for p in s.points]
+        self._set_working(False)
+        if not (ppm and s.points):
+            self.values = [hm.point_value(self.spec, p) for p in s.points]
+            self.grid, self._heat = None, None
+            self.update()
+            return
+        points, spec, radius = list(s.points), self.spec, s.radius_m
+        w, h = s.plan.width, s.plan.height
+        if hm.estimate_work(w, h, len(points), radius * ppm) <= hm.SYNC_WORK:
+            self.values = [hm.point_value(spec, p) for p in points]
+            self.grid = hm.compute_grid(w, h, ppm, points, spec, radius)
+            self._heat = heat_images(self.grid, spec, self.dark_paper())
+            self.update()
+            return
+        self.grid, self._heat, self.values = None, None, []
+        self._set_working(True)
+        snapshot = sm.Survey(s.plan, s.scale, points, s.level_dbm, radius)  # frozen copy
+        threading.Thread(target=self._compute, args=(gen, snapshot, spec), daemon=True).start()
+        self._poll_timer.start()
+        self.update()
+
+    def refresh_now(self) -> None:
+        """Like refresh() but always on this thread (for exports); may take a while."""
+        self.cancel_compute()
+        s, spec = self.survey, self.spec
+        ppm = s.scale.px_per_m
+        self.values = [hm.point_value(spec, p) for p in s.points]
         if ppm and s.points:
             self.grid = hm.compute_grid(
-                s.plan.width, s.plan.height, ppm, s.points, self.spec, s.radius_m
+                s.plan.width, s.plan.height, ppm, s.points, spec, s.radius_m
             )
-            self._heat = heat_images(self.grid, self.spec, self.dark_paper())
+            self._heat = heat_images(self.grid, spec, self.dark_paper())
         else:
             self.grid, self._heat = None, None
         self.update()
+
+    def _compute(self, gen: int, snap: sm.Survey, spec: hm.LayerSpec) -> None:
+        ppm = snap.scale.px_per_m or 1.0
+        try:
+            values = [hm.point_value(spec, p) for p in snap.points]
+            grid = hm.compute_grid(
+                snap.plan.width,
+                snap.plan.height,
+                ppm,
+                snap.points,
+                spec,
+                snap.radius_m,
+                cancel=lambda: gen != self._gen,
+            )
+            mask = coverage_mask(snap)  # also slow for thousands of points: do it here too
+            self._results.put((gen, spec, values, grid, (self._cov_key_for(snap), mask)))
+        except hm.Cancelled:
+            pass
+        except Exception:  # the worker must report back; the view then shows no heatmap
+            self._results.put((gen, spec, None, None, None))
+
+    def poll(self) -> None:
+        """Take a finished calculation from the worker (a timer calls this; tests may too)."""
+        while True:
+            try:
+                gen, spec, values, grid, cover = self._results.get_nowait()
+            except queue.Empty:
+                break
+            if gen != self._gen:
+                continue
+            self.values = values or []
+            self.grid = grid
+            if cover is not None:
+                self._cov_key, self._cov_img = cover
+            self._heat = heat_images(grid, spec, self.dark_paper()) if grid is not None else None
+            self._set_working(False)
+            self.update()
+        if not self.working:
+            self._poll_timer.stop()
+
+    def cancel_compute(self) -> None:
+        """Stop any calculation in progress (the worker notices at its next row)."""
+        self._gen += 1
+        self._set_working(False)
+        self._poll_timer.stop()
+
+    def _set_working(self, working: bool) -> None:
+        if working != self.working:
+            self.working = working
+            self.working_changed.emit(working)
+
+    @staticmethod
+    def _cov_key_for(s: sm.Survey) -> tuple:
+        ppm = s.scale.px_per_m or 0.0
+        return (s.radius_m * ppm, s.plan.width, s.plan.height, tuple((p.x, p.y) for p in s.points))
+
+    def _coverage(self) -> QImage | None:
+        """The radius mask, cached until the points, radius, scale or plan size change."""
+        s = self.survey
+        key = self._cov_key_for(s)
+        if key != self._cov_key:
+            self._cov_img = coverage_mask(s)
+            self._cov_key = key
+        return self._cov_img
 
     def style_now(self) -> SceneStyle:
         pal = self.palette()
@@ -453,6 +572,8 @@ class SurveyView(QWidget):
 
     def value_text_at(self, x: float, y: float) -> str:
         """What the layer is at a plan position, in words (for the hover readout)."""
+        if self.working:
+            return "calculating the heatmap..."
         if self.grid is None:
             return ""
         return hm.format_value(self.spec, self.grid.value_at(x, y))
@@ -489,12 +610,25 @@ class SurveyView(QWidget):
             self.selected,
             self.pending,
             self.scale_marks,
+            self._coverage() if self.grid is not None else None,
         )
+        if self.working:
+            self._paint_working(p, style)
         if self.hasFocus():
             p.setPen(QPen(style.accent, 2))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRect(self.rect().adjusted(1, 1, -1, -1))
         p.end()
+
+    def _paint_working(self, p: QPainter, style: SceneStyle) -> None:
+        text = f"Calculating the heatmap for {len(self.survey.points)} points..."
+        fm = QFontMetrics(p.font())
+        box = QRectF(12, 12, fm.horizontalAdvance(text) + 24, fm.height() + 16)
+        p.setPen(QPen(style.muted, 1))
+        p.setBrush(style.surface)
+        p.drawRoundedRect(box, 4, 4)
+        p.setPen(style.ink)
+        p.drawText(QPointF(box.left() + 12, box.top() + 8 + fm.ascent()), text)
 
     # -------------------------------------------------------------------- events
     def _plan_pos(self, pos: QPointF) -> tuple[float, float]:
@@ -590,6 +724,8 @@ class SurveyView(QWidget):
     def render_export(self) -> QImage:
         """The heatmap as a picture on white paper, with the legend underneath."""
         s = self.survey
+        if self.working:  # an export is asked for now: finish the calculation here, exactly
+            self.refresh_now()
         longest = max(s.plan.width, s.plan.height)
         f = min(1.0, 2400 / longest)
         w, h = max(round(s.plan.width * f), 1), max(round(s.plan.height * f), 1)

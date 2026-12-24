@@ -10,19 +10,23 @@ there: that is a measurement, so it pulls the surface down like any other value.
 Access points: one radio can advertise several SSIDs, each with its own BSSID. For "second
 strongest AP", "APs at or above a level" and "co-channel overlap" those BSSIDs are grouped
 into one AP by ap_key(): same band, same channel, and BSSIDs that are identical except for
-the last hex digit. THIS IS AN ASSUMPTION about how vendors number multi-SSID radios, not
-something the beacon says. ap_key() is the one place to change it (AP_NAME_OVERRIDES maps a
-BSSID to an AP name and wins over the heuristic). The one-AP and one-SSID layers still
-work on single BSSIDs and SSIDs as heard.
+the last hex digit (an unknown channel never merges). THIS IS AN ASSUMPTION about how vendors
+number multi-SSID radios, not something the beacon says. Known limit: two separate radios on
+one channel whose BSSIDs differ only in the last digit are merged into one. ap_key() is the
+one place to change it (AP_NAME_OVERRIDES maps a BSSID to an AP name and wins over the
+heuristic). The one-AP and one-SSID layers still work on single BSSIDs and SSIDs as heard.
 
-The grid is coarse on purpose (at most MAX_CELLS cells); the picture is drawn smoothed. Points
-are bucketed so each cell only looks at nearby points.
+The grid is coarse on purpose (at most MAX_CELLS cells, whose size depends only on the plan
+size, never on the number of points); the picture is drawn smoothed. Points are bucketed so
+each cell only looks at nearby points. A cell that holds exactly one measured point shows that
+point's own value.
 """
 
 from __future__ import annotations
 
 import bisect
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from .survey_model import NOT_HEARD_DBM, Point, Reading
@@ -37,8 +41,10 @@ OVERLAP = "overlap"
 MAX_CELLS = 12_000
 FADE_FRACTION = 0.25  # the painted edge fades over the last quarter of the radius
 MIN_FADE = 0.4  # ...but never fainter than this, so weak cells stay visibly painted
-THIN_ABOVE = 600  # with more points than this, points closer than THIN_FRACTION * radius merge
-THIN_FRACTION = 0.25  # (averaged, for the picture only) so a huge survey stays quick
+# The map is exact: every cell uses every measured point within the radius, however many
+# there are. A big survey is therefore slow, so callers compute it off the UI thread when
+# estimate_work() says so; nothing here averages, thins or skips points.
+SYNC_WORK = 1_500_000  # estimated distance checks that are still fine on the UI thread
 
 # Colour bands. dBm layers have four bands split at the pass level (below level-10, below the
 # level, below level+10, above); count layers split at 0, 1, 2 and 3 or more. Single-hue blue
@@ -88,6 +94,8 @@ def ap_key(r: Reading) -> str:
     name = AP_NAME_OVERRIDES.get(r.bssid)
     if name is not None:
         return "name:" + name
+    if r.channel is None:  # channel unknown: nothing says these share a radio, so never merge
+        return f"bssid:{r.bssid}"
     return f"{r.band}|{r.channel}|{r.bssid[:-1]}"
 
 
@@ -251,18 +259,15 @@ def idw(
     return num / den, math.sqrt(nearest)
 
 
-def thin(
-    samples: list[tuple[float, float, float]], size_px: float
-) -> list[tuple[float, float, float]]:
-    """Average samples that fall in the same size_px square (keeps the work bounded)."""
-    bins: dict[tuple[int, int], list[float]] = {}
-    for x, y, v in samples:
-        acc = bins.setdefault((int(x // size_px), int(y // size_px)), [0.0, 0.0, 0.0, 0.0])
-        acc[0] += x
-        acc[1] += y
-        acc[2] += v
-        acc[3] += 1
-    return [(a[0] / a[3], a[1] / a[3], a[2] / a[3]) for a in bins.values()]
+class Cancelled(Exception):
+    """compute_grid was told to stop."""
+
+
+def estimate_work(plan_w: int, plan_h: int, n_points: int, radius_px: float) -> float:
+    """Rough number of point-to-cell distance checks compute_grid will make."""
+    cells = min(MAX_CELLS, plan_w * plan_h)
+    share = min(1.0, 9 * radius_px * radius_px / max(plan_w * plan_h, 1))  # the 3 x 3 buckets
+    return cells * n_points * share
 
 
 @dataclass(frozen=True)
@@ -293,13 +298,13 @@ def compute_grid(
     spec: LayerSpec,
     radius_m: float,
     max_cells: int = MAX_CELLS,
+    cancel: Callable[[], bool] | None = None,
 ) -> HeatGrid:
+    """Exact inverse-distance map of the points; raises Cancelled if cancel() turns true."""
     radius_px = radius_m * px_per_m
     cell = max(1, math.ceil(math.sqrt(plan_w * plan_h / max_cells)))
     cols, rows = math.ceil(plan_w / cell), math.ceil(plan_h / cell)
     samples = [(p.x, p.y, point_value(spec, p)) for p in points]
-    if len(samples) > THIN_ABOVE:
-        samples = thin(samples, radius_px * THIN_FRACTION)
 
     # Bucket the samples in squares of one radius; a cell only needs its 3 x 3 neighbourhood.
     buckets: dict[tuple[int, int], list[tuple[float, float, float]]] = {}
@@ -323,6 +328,8 @@ def compute_grid(
     nearest: list[float | None] = [None] * (cols * rows)
     r2 = radius_px * radius_px
     for r in range(rows):
+        if cancel is not None and cancel():
+            raise Cancelled
         cy = (r + 0.5) * cell
         by = int(cy // radius_px)
         for c in range(cols):
@@ -352,4 +359,13 @@ def compute_grid(
             elif den > 0.0:
                 values[r * cols + c] = num / den
                 nearest[r * cols + c] = math.sqrt(best)
+    # A cell that holds exactly one measured point shows that point's own value, so a
+    # measured point is never blended away by the cell centre being a little off to one side.
+    held: dict[int, list[float]] = {}
+    for sx, sy, v in samples:
+        c, r = min(int(sx // cell), cols - 1), min(int(sy // cell), rows - 1)
+        held.setdefault(r * cols + c, []).append(v)
+    for index, vs in held.items():
+        if len(vs) == 1:
+            values[index], nearest[index] = vs[0], 0.0
     return HeatGrid(cols, rows, cell, values, nearest, radius_px)

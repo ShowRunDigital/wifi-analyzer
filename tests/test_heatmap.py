@@ -69,8 +69,21 @@ class GridTests(unittest.TestCase):
         g = self.grid(points)
         samples = [(p.x, p.y, float(max(r.rssi_dbm for r in p.readings))) for p in points]
         painted = 0
+        pinned = {
+            (int(p.y // g.cell_px), int(p.x // g.cell_px))
+            for p in points
+            if sum(
+                1
+                for q in points
+                if (int(q.y // g.cell_px), int(q.x // g.cell_px))
+                == (int(p.y // g.cell_px), int(p.x // g.cell_px))
+            )
+            == 1
+        }  # a cell holding exactly one measured point shows that point's own value
         for r in range(g.rows):
             for c in range(g.cols):
+                if (r, c) in pinned:
+                    continue
                 cx, cy = (c + 0.5) * g.cell_px, (r + 0.5) * g.cell_px
                 want = hm.idw(cx, cy, samples, 8 * PX_PER_M)
                 got = g.values[r * g.cols + c]
@@ -262,6 +275,34 @@ class ApGroupingTests(unittest.TestCase):
         self.assertNotEqual(hm.ap_key(a), hm.ap_key(rd(self.X[1], -50, channel=36, band="6 GHz")))
         self.assertNotEqual(hm.ap_key(a), hm.ap_key(rd("02:11:22:33:45:50", -50)))
 
+    def test_last_digit_boundaries(self):
+        def k(bssid, channel=36):
+            return hm.ap_key(rd(bssid, -50, channel=channel))
+
+        base = "02:11:22:33:44:"
+        # 00..0f differ only in the last hex digit: one AP. 0f and 10 differ in the 2nd digit too.
+        self.assertEqual({k(base + f"0{d:x}") for d in range(16)}, {k(base + "00")})
+        self.assertNotEqual(k(base + "0f"), k(base + "10"))
+        self.assertEqual(k(base + "10"), k(base + "1f"))
+        self.assertNotEqual(k(base + "1f"), k(base + "20"))
+
+    def test_two_separate_radios_that_differ_only_in_the_last_digit_do_merge(self):
+        # Documented limitation: the heuristic cannot tell a second AP from a second SSID.
+        a, b = rd("02:11:22:33:44:a0", -50, "Lobby"), rd("02:11:22:33:44:a1", -52, "Hall")
+        self.assertEqual(hm.ap_key(a), hm.ap_key(b))
+        self.assertEqual(
+            hm.point_value(hm.LayerSpec(hm.AP_COUNT, level_dbm=-70), pt(1, 1, a, b)), 1
+        )
+
+    def test_an_unknown_channel_never_merges_radios(self):
+        a = rd("02:11:22:33:44:a0", -50, channel=None, band="unknown")
+        b = rd("02:11:22:33:44:a1", -52, channel=None, band="unknown")
+        self.assertNotEqual(hm.ap_key(a), hm.ap_key(b))
+        self.assertEqual(hm.ap_key(a), hm.ap_key(rd("02:11:22:33:44:a0", -60, channel=None)))
+        p = pt(1, 1, a, b)
+        self.assertEqual(hm.point_value(hm.LayerSpec(hm.AP_COUNT, level_dbm=-70), p), 2)
+        self.assertEqual(hm.point_value(hm.LayerSpec(hm.OVERLAP, level_dbm=-70), p), 0)
+
     def test_the_bssid_and_ssid_layers_still_see_single_bssids(self):
         p = self.point()
         self.assertEqual(hm.point_value(hm.LayerSpec(hm.AP, self.X[2]), p), -51)
@@ -276,35 +317,86 @@ class ApGroupingTests(unittest.TestCase):
             self.assertEqual(hm.point_value(hm.LayerSpec(hm.AP_COUNT, level_dbm=-100), p), 2)
 
 
-class BudgetTests(unittest.TestCase):
-    def test_a_huge_dense_survey_stays_within_a_time_budget_and_keeps_its_shape(self):
-        rng = random.Random(5)
-        points = [
-            pt(
-                rng.uniform(0, 29),
-                rng.uniform(0, 19),
-                *[
-                    rd(f"02:00:00:00:{i:02x}:01", rng.randint(-90, -40), channel=36)
-                    for i in range(30)
-                ],
-            )
-            for _ in range(5000)
+class ExactnessTests(unittest.TestCase):
+    """The map must not change because of how many points there are."""
+
+    def lattice(self, n, spacing_px, avoid=None, margin=30.0):
+        side = math.ceil(math.sqrt(n))
+        out = []
+        for i in range(side):
+            for j in range(side):
+                x, y = margin + spacing_px * i, margin + spacing_px * j
+                if avoid and math.dist((x, y), avoid) < 40:
+                    continue
+                out.append((x, y))
+        return out[:n]
+
+    def test_a_dead_spot_among_650_strong_points_still_fails(self):
+        centre = (800.0, 500.0)
+        strong = [
+            Point(x, y, 1.0, (rd(A, -45),))
+            for x, y in self.lattice(650, 61.0, avoid=centre, margin=20.0)
         ]
-        for kind in (hm.STRONGEST, hm.OVERLAP, hm.AP_COUNT):
-            t0 = time.perf_counter()
-            g = hm.compute_grid(1200, 800, PX_PER_M, points, hm.LayerSpec(kind), 8.0)
-            took = time.perf_counter() - t0
-            self.assertLess(took, 2.5, f"{kind}: {took:.2f} s")
-            self.assertTrue(all(v is not None for v in g.values))  # dense: everything painted
+        self.assertEqual(len(strong), 650)
+        near = [
+            Point(centre[0] + dx, centre[1] + dy, 1.0, readings)
+            for dx, dy, readings in (
+                (-6.0, 0.0, ()),  # heard nothing: a real dead spot
+                (6.0, 0.0, ()),
+                (0.0, 6.0, ()),
+                (0.0, -6.0, (rd(A, -45),)),
+            )
+        ]
+        spec = hm.LayerSpec(hm.STRONGEST, level_dbm=-67)
+        g = hm.compute_grid(1600, 1000, PX_PER_M, [*strong, *near], spec, 8.0)
+        value = g.value_at(*centre)
+        self.assertLess(value, -70.0)  # averaging the nearby points away gave about -57
+        self.assertTrue(hm.failing(spec, value))
+        # and it is the same answer as with only the nearby points: count does not matter
+        alone = hm.compute_grid(1600, 1000, PX_PER_M, near, spec, 8.0).value_at(*centre)
+        self.assertLess(abs(value - alone), 8.0)
 
-    def test_thinning_only_merges_points_in_the_same_small_square(self):
-        merged = hm.thin([(1.0, 1.0, -40.0), (2.0, 2.0, -60.0), (50.0, 50.0, -80.0)], 10.0)
-        self.assertEqual(sorted(merged), [(1.5, 1.5, -50.0), (50.0, 50.0, -80.0)])
+    def test_each_measured_point_reads_its_own_value_at_any_point_count(self):
+        rng = random.Random(9)
+        for n in (5, 60, 700, 1200):
+            side = math.ceil(math.sqrt(n))
+            points = [
+                Point(30.0 + 200.0 * i, 30.0 + 200.0 * j, 1.0, (rd(A, rng.randint(-95, -35)),))
+                for i in range(side)
+                for j in range(side)
+            ][:n]
+            w = int(30 + 200 * side)
+            g = hm.compute_grid(w, w, PX_PER_M, points, hm.LayerSpec(hm.STRONGEST), 8.0)
+            for p in points:
+                self.assertEqual(g.value_at(p.x, p.y), float(p.readings[0].rssi_dbm), (n, p.x, p.y))
 
-    def test_a_normal_survey_is_not_thinned(self):
-        points = [pt(i, 1, rd(A, -50 - i)) for i in range(20)]
-        g = hm.compute_grid(1000, 100, PX_PER_M, points, hm.LayerSpec(hm.STRONGEST), 8.0)
-        self.assertAlmostEqual(g.value_at(5 * PX_PER_M, 1 * PX_PER_M), -55.0, delta=1.5)
+    def test_the_same_points_give_the_same_value_whatever_else_is_on_the_plan(self):
+        spec = hm.LayerSpec(hm.STRONGEST)
+        mine = [pt(10, 10, rd(A, -50)), pt(12, 10, rd(A, -90))]
+        far = [pt(30 + i, 30, rd(A, -40)) for i in range(40)]  # beyond the radius of mine
+        a = hm.compute_grid(1600, 1600, PX_PER_M, mine, spec, 8.0)
+        b = hm.compute_grid(1600, 1600, PX_PER_M, mine + far, spec, 8.0)
+        for x, y in ((400, 400), (440, 410), (500, 400), (360, 380)):
+            self.assertEqual(a.value_at(x, y), b.value_at(x, y))
+
+    def test_work_estimate_separates_ordinary_from_huge_surveys(self):
+        ordinary = hm.estimate_work(2400, 1600, 300, 8.0 * PX_PER_M)
+        huge = hm.estimate_work(1200, 800, 5000, 8.0 * PX_PER_M)
+        self.assertLess(ordinary, hm.SYNC_WORK)
+        self.assertGreater(huge, hm.SYNC_WORK)
+
+    def test_a_computation_can_be_cancelled(self):
+        points = [pt(i % 40, i // 40, rd(A, -50)) for i in range(400)]
+        calls = []
+
+        def cancel():
+            calls.append(1)
+            return len(calls) > 3
+
+        with self.assertRaises(hm.Cancelled):
+            hm.compute_grid(
+                1600, 1000, PX_PER_M, points, hm.LayerSpec(hm.STRONGEST), 8.0, cancel=cancel
+            )
 
 
 class LayerTests(unittest.TestCase):

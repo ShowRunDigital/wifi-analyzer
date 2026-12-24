@@ -658,3 +658,107 @@ class WindowTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def dense_survey(n, w=1200, h=800):
+    import random
+
+    rng = random.Random(4)
+    pts = [
+        sm.Point(
+            rng.uniform(0, w),
+            rng.uniform(0, h),
+            1.0,
+            (sm.Reading(f"02:00:00:00:{i:02x}:01", "Corp", rng.randint(-90, -40), 36, "5 GHz"),),
+        )
+        for i in range(n)
+        for _ in range(1)
+    ]
+    return sm.Survey(plan=sm.Plan(w, h, None), scale=sm.Scale(40.0), points=pts)
+
+
+class BigSurveyTests(TabCase):
+    def test_a_big_survey_is_calculated_off_the_ui_thread_with_a_working_state(self):
+        tab = self.make()
+        view = tab.view
+        t0 = time.perf_counter()
+        tab.set_survey(dense_survey(5000))  # exact result takes seconds: must not block here
+        took = time.perf_counter() - t0
+        self.assertLess(took, 1.0, f"UI thread blocked for {took:.2f} s")
+        self.assertTrue(view.working)
+        self.assertIsNone(view.grid)
+        self.assertIn("Calculating", tab.message.text())
+        self.assertFalse(view.grab().isNull())  # paints (with the working note) meanwhile
+        self.assertEqual(view.value_text_at(100, 100), "calculating the heatmap...")
+        view.cancel_compute()
+        self.assertFalse(view.working)
+
+    def test_the_result_is_exact_and_arrives_through_poll(self):
+        survey = dense_survey(900)  # over the synchronous limit, still quick enough to finish
+        spec = hm.LayerSpec(hm.STRONGEST)
+        self.assertGreater(hm.estimate_work(1200, 800, 900, 320.0), hm.SYNC_WORK)
+        tab = self.make(survey=survey)
+        end = time.monotonic() + 60
+        while tab.view.working and time.monotonic() < end:
+            tab.view.poll()
+            APP.processEvents()
+            time.sleep(0.02)
+        self.assertFalse(tab.view.working)
+        want = hm.compute_grid(1200, 800, 40.0, survey.points, spec, 8.0)
+        self.assertEqual(tab.view.grid.values, want.values)
+        self.assertEqual(len(tab.view.values), 900)
+        self.assertNotIn("Calculating", tab.message.text())
+        from unittest import mock
+
+        from wifi_analyzer import survey_view
+
+        with mock.patch.object(survey_view, "coverage_mask") as built:
+            tab.view.grab()
+        built.assert_not_called()  # the worker already made the radius mask
+
+    def test_a_newer_request_drops_an_older_result(self):
+        tab = self.make()
+        tab.set_survey(dense_survey(900))
+        first = tab.view._gen
+        tab.view.set_spec(hm.LayerSpec(hm.AP_COUNT))
+        self.assertGreater(tab.view._gen, first)
+        end = time.monotonic() + 60
+        while tab.view.working and time.monotonic() < end:
+            tab.view.poll()
+            time.sleep(0.02)
+        self.assertEqual(tab.view.spec.kind, hm.AP_COUNT)
+        self.assertTrue(all(v is None or v == int(v) or v >= 0 for v in tab.view.grid.values))
+
+    def test_export_of_a_big_survey_finishes_the_calculation_itself(self):
+        tab = self.make()
+        tab.set_survey(dense_survey(900))
+        with tempfile.TemporaryDirectory(prefix="wf-survey-15-") as d:
+            self.assertTrue(tab.export_png(Path(d) / "big.png"))
+        self.assertFalse(tab.view.working)
+        self.assertIsNotNone(tab.view.grid)
+
+
+class CoverageCacheTests(TabCase):
+    def test_the_clip_path_is_built_once_until_something_changes(self):
+        from unittest import mock
+
+        from wifi_analyzer import survey_view
+
+        tab = self.make(survey=syn.demo_survey())
+        with mock.patch.object(survey_view, "coverage_mask", wraps=survey_view.coverage_mask) as m:
+            for _ in range(5):
+                tab.view.grab()
+            self.assertEqual(m.call_count, 1)  # first paint builds it, the rest reuse it
+            tab.view.vp.pan(10, 10)  # panning and zooming do not rebuild it
+            tab.view.grab()
+            self.assertEqual(m.call_count, 1)
+            tab.radius_spin.setValue(3.0)
+            tab.view.grab()
+            self.assertEqual(m.call_count, 2)
+            tab.survey.add_point(sm.Point(5, 5, 1.0, ()))
+            tab.view.refresh()
+            tab.view.grab()
+            self.assertEqual(m.call_count, 3)
+            tab.apply_scale((0, 0), (100, 0), 5.0, "m")
+            tab.view.grab()
+            self.assertEqual(m.call_count, 4)

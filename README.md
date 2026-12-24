@@ -160,9 +160,13 @@ Licences: PySide6 and Qt are used under the GPL-3.0, like this project. See
   (light) paper in both Windows themes; a blank grid follows the theme.
 - **Radius is a hard limit**: colour is clipped to circles of the radius around the
   points, whatever the grid cell size.
-- **Large surveys**: above 600 points, points closer than a quarter of the radius are
-  averaged for the picture (the saved points and the CSV are untouched), which keeps
-  5000 points to about a quarter of a second.
+- **The map never changes because of how many points there are.** Every cell uses every
+  measured point within the radius; nothing is averaged, thinned or skipped, and the grid
+  cell size depends only on the plan size. A cell that holds exactly one measured point
+  shows that point's own value. A big survey is therefore slow to calculate (5000 points
+  took about 4 s here), so above a work estimate it is calculated on a worker thread: the
+  window stays usable and shows "Calculating the heatmap...". The radius mask used for
+  clipping is built once and cached until the points, radius or scale change.
 - **Survey file** (`.wfsurvey`): versioned JSON with the floor plan embedded as PNG. Opening
   treats the file as untrusted: size limits, strict types, finite numbers, no unknown
   fields, nothing is ever executed. A file saved by a newer version is refused with a
@@ -186,7 +190,9 @@ closed.
 - Survey: stop-and-measure only (no continuous walk); floor plans are images, not PDF.
 - Survey AP counting is an **assumption**: for the second-best AP, AP count and co-channel
   overlap layers, BSSIDs on the same band and channel whose addresses differ only in the
-  last hex digit are counted as one AP (one radio with several SSIDs). The beacon does not
+  last hex digit are counted as one AP (one radio with several SSIDs); an unknown channel
+  never merges. Two separate radios on one channel that differ only in the last digit are
+  merged by mistake. The beacon does not
   say this; the rule lives in one function (`heatmap.ap_key`) so a BSSID-to-AP-name list can
   override it. Overlap counts only the same band and channel: **adjacent-channel and
   channel-width overlap are not counted.**

@@ -324,6 +324,7 @@ class SurveyTab(QWidget):
         self.view.plan_clicked.connect(self.on_plan_click)
         self.view.point_clicked.connect(self.select_point)
         self.view.hovered.connect(self._on_hover)
+        self.view.working_changed.connect(self._on_working)
         col.addWidget(self.view, 1)
         self.legend = LegendWidget(self.view)
         col.addWidget(self.legend)
@@ -448,6 +449,8 @@ class SurveyTab(QWidget):
         self.btn_location.setVisible(location_button)
 
     def _show_default_hint(self) -> None:
+        if self.view.working:
+            return  # the 'Calculating...' note stays until the map is done
         s = self.survey
         self.say(
             "Click the plan where you stand to measure. The default pass level "
@@ -457,6 +460,15 @@ class SurveyTab(QWidget):
             if s.scale.px_per_m
             else "Set the scale first: choose Set scale, click two points, type the distance."
         )
+
+    def _on_working(self, working: bool) -> None:
+        if working:
+            self.say(
+                f"Calculating the heatmap for {len(self.survey.points)} points. It is exact (no "
+                "point is skipped or merged), so a big survey takes a few seconds."
+            )
+        elif self.message.text().startswith("Calculating"):
+            self._show_default_hint()
 
     def _on_hover(self, pos: object) -> None:
         if pos is None:
@@ -780,5 +792,6 @@ class SurveyTab(QWidget):
         return True
 
     def shutdown(self) -> None:
+        self.view.cancel_compute()
         self._stop.set()
         self._timer.stop()
