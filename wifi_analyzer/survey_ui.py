@@ -1384,7 +1384,9 @@ class SurveyTab(QWidget):
         the controls that could change it are disabled, and anything that still got through (a
         survey opened by code, say) is caught by comparing the token taken at the start."""
         token = self._export_token()
-        if self.planning and self.planner.state.prediction is None:
+        if self.planning and (
+            self.planner.state.prediction is None or self.planner.report_result() is None
+        ):
             self.say(
                 "The picture was not saved: there is no prediction on the map yet ("
                 + (self.planner.state.note or "wait for it")

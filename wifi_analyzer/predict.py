@@ -10,7 +10,8 @@ the ITU text itself was not read. There is no verified N for 2.4 or 6 GHz: the b
 frequencies and the exponent used there are PROJECT ASSUMPTIONS.
 
 The received level of a virtual AP at a place is EIRP - L(d) - the loss of every wall that the
-straight line from the AP to that place touches or crosses (each wall counted once). The
+straight line from the AP to that place touches or crosses (each wall counted once; pieces of
+one loss that meet end to end in a straight line are one wall, see _joined). The
 receive antenna is taken as 0 dBi. Within 1 m of an AP the loss is held at its 1 m value (a
 free-space-like floor), so no place is predicted stronger than 1 m from the antenna.
 
@@ -172,18 +173,48 @@ def input_from(survey: sm.Survey) -> PlanInput | None:
     )
 
 
+def _joined(
+    walls: list[tuple[Pt, Pt, float]],
+) -> list[tuple[Pt, Pt, float]]:
+    """Walls of one loss that run in one straight line and meet end to end (they share an
+    end point and lie on opposite sides of it) are one wall drawn in pieces: they are joined,
+    so a path that passes exactly through the joint is counted once, not once per piece. Walls
+    that meet at an angle (a real corner), that have a gap, that overlap or that differ in
+    loss are never joined, so nothing is ever counted less than it is."""
+    out = list(walls)
+    merged = True
+    while merged:
+        merged = False
+        for i in range(len(out)):
+            for j in range(i + 1, len(out)):
+                (a0, a1, da), (b0, b1, db) = out[i], out[j]
+                if da != db:
+                    continue
+                for s, pa in ((a0, a1), (a1, a0)):
+                    for s2, pb in ((b0, b1), (b1, b0)):
+                        if s != s2 or _orient(pa, s, pb) != 0:
+                            continue
+                        if (pa[0] - s[0]) * (pb[0] - s[0]) + (pa[1] - s[1]) * (pb[1] - s[1]) < 0:
+                            out[i] = (pa, pb, da)
+                            del out[j]
+                            merged = True
+                            break
+                    if merged:
+                        break
+                if merged:
+                    break
+            if merged:
+                break
+    return out
+
+
 def _boxes(inp: PlanInput) -> list[tuple[float, float, float, float, Pt, Pt, float]]:
+    pieces = [
+        ((w.x1, w.y1), (w.x2, w.y2), db) for w, db in zip(inp.walls, inp.wall_dbs, strict=True)
+    ]
     return [
-        (
-            min(w.x1, w.x2),
-            min(w.y1, w.y2),
-            max(w.x1, w.x2),
-            max(w.y1, w.y2),
-            (w.x1, w.y1),
-            (w.x2, w.y2),
-            db,
-        )
-        for w, db in zip(inp.walls, inp.wall_dbs, strict=True)
+        (min(p[0], q[0]), min(p[1], q[1]), max(p[0], q[0]), max(p[1], q[1]), p, q, db)
+        for p, q, db in _joined(pieces)
     ]
 
 

@@ -152,6 +152,50 @@ class WallTests(unittest.TestCase):
         self.assertAlmostEqual(base - self.rx([wall(50, 0, 50, 20, 7.0)]), 7.0, places=9)
 
 
+class JointTests(unittest.TestCase):
+    """Pieces of one straight wall that meet end to end are one wall; real corners are not."""
+
+    def rx(self, walls, **kw):
+        inp = planning_input(walls=walls, aps=[ap(0, 0)], **kw)
+        return pr.rx_dbm(inp, inp.aps[0], 100.0, 0.0)
+
+    def lost(self, walls):
+        return self.rx([]) - self.rx(walls)
+
+    def test_a_path_through_the_joint_of_two_pieces_is_counted_once(self):
+        two = [wall(50, -20, 50, 0, 5.0), wall(50, 0, 50, 20, 5.0)]
+        self.assertAlmostEqual(self.lost(two), 5.0, places=9)
+        self.assertAlmostEqual(self.lost(list(reversed(two))), 5.0, places=9)
+        flipped = [wall(50, 0, 50, -20, 5.0), wall(50, 20, 50, 0, 5.0)]  # drawn the other way
+        self.assertAlmostEqual(self.lost(flipped), 5.0, places=9)
+
+    def test_a_chain_of_pieces_is_one_wall_and_the_order_does_not_matter(self):
+        chain = [wall(50, -30, 50, -10, 4.0), wall(50, 10, 50, 30, 4.0), wall(50, -10, 50, 10, 4.0)]
+        self.assertAlmostEqual(self.lost(chain), 4.0, places=9)
+
+    def test_nothing_is_joined_that_is_not_one_straight_wall(self):
+        # a real corner through its exact corner point: each wall still counts
+        corner = [wall(50, 0, 50, 20, 5.0), wall(50, 0, 80, 0, 5.0)]
+        self.assertAlmostEqual(self.lost(corner), 10.0, places=9)
+        # a different loss on each piece
+        mixed = [wall(50, -20, 50, 0, 5.0), wall(50, 0, 50, 20, 8.0)]
+        self.assertAlmostEqual(self.lost(mixed), 13.0, places=9)
+        # a gap between the pieces leaves a door: the path through the gap loses nothing
+        gap = [wall(50, -20, 50, -1, 5.0), wall(50, 1, 50, 20, 5.0)]
+        self.assertAlmostEqual(self.lost(gap), 0.0, places=9)
+        # overlapping pieces are two walls on top of each other, as drawn
+        over = [wall(50, -20, 50, 5, 5.0), wall(50, -5, 50, 20, 5.0)]
+        self.assertAlmostEqual(self.lost(over), 10.0, places=9)
+        # two separate walls crossed one after the other
+        apart = [wall(40, -20, 40, 20, 5.0), wall(60, -20, 60, 20, 5.0)]
+        self.assertAlmostEqual(self.lost(apart), 10.0, places=9)
+
+    def test_the_pieces_drawn_in_the_demo_are_untouched(self):
+        s = syn.demo_survey()
+        inp = pr.input_from(s)
+        self.assertEqual(len(pr._boxes(inp)), len(inp.walls))  # their door gaps keep them apart
+
+
 class SegmentTests(unittest.TestCase):
     def test_named_cases(self):
         cases = [

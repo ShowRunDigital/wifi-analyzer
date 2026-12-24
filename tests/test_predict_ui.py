@@ -451,6 +451,57 @@ class MarkingTests(PlanCase):
         self.assertNotEqual(full.copy(top_left), bare.copy(top_left))
         self.assertEqual(got.size(), full.size())
 
+    def test_a_planning_export_works_for_a_survey_with_points_and_a_scale(self):
+        tab = self.make(syn.demo_survey())
+        self.assertTrue(tab.survey.points and tab.survey.scale.px_per_m)
+        self.assertTrue(tab.view.grid is None and not tab.view.grid_expected())
+        wait_prediction(tab)
+        path = self.dir / "p.png"
+        self.assertTrue(tab.export_png(path))
+        self.assertFalse(QImage(str(path)).isNull())
+        self.assertNotIn("stopped", tab.message.text())
+        with mock.patch.object(spv, "paint_banner", lambda *a, **k: None):
+            bare = tab.view.render_export()
+        self.assertNotEqual(QImage(str(path)), bare)  # the saved picture carries the banner
+        tab.set_planning(False)  # measuring again: the measured rule is as it was
+        self.assertTrue(tab.view.grid_expected())
+
+    def _refused(self, tab, why):
+        path = self.dir / "refused.png"
+        self.assertFalse(tab.export_png(path), why)
+        self.assertFalse(path.exists(), why)
+        self.assertIn("not saved", tab.message.text(), why)
+
+    def test_a_pending_stopped_failed_or_stale_prediction_is_never_exported(self):
+        tab = self.make(syn.demo_survey())
+        pl = tab.planner
+        wait_prediction(tab)
+        # pending: an edit dropped the old prediction and the new one has not come yet
+        pl.add_ap(900.0, 500.0)
+        pl._debounce.stop()
+        self.assertIsNone(pl.state.prediction)
+        self._refused(tab, "pending")
+        # stopped: the run was cancelled before it finished
+        pl.start()
+        pl.runner.cancel()
+        pl.runner._thread.join(30)
+        pl.poll()
+        self.assertIsNone(pl.state.prediction)
+        self._refused(tab, "stopped")
+        # failed: the calculation raised
+        with mock.patch.object(predict_runner.pr, "compute", side_effect=RuntimeError("x")):
+            pl.start()
+            pl.runner._thread.join(30)
+            pl.poll()
+        self.assertIsNone(pl.state.prediction)
+        self.assertIn("could not be calculated", pl.state.note)
+        self._refused(tab, "failed")
+        # stale: the inputs changed without the panel being told; the held result is not theirs
+        wait_prediction(tab)
+        self.assertTrue(tab.export_png(self.dir / "ok.png"))
+        tab.survey.walls.append(custom_wall(100, 100, 300, 100))
+        self._refused(tab, "stale")
+
     def test_the_banner_is_drawn_on_the_map_widget(self):
         tab = self.make(syn.demo_survey())
         wait_prediction(tab)
@@ -629,6 +680,25 @@ class ReportTests(PlanCase):
         self.assertIn("Predicted coverage (planning)", text)
         for secret in ("Secret-Boardroom", "Demo AP", "02:00:5e", "Corp-Staff", "Planned AP"):
             self.assertNotIn(secret, text, secret)
+
+    def test_a_masked_report_never_draws_a_virtual_ap_name_into_the_map_picture(self):
+        s = syn.demo_survey()
+        s.virtual_aps[0] = replace(s.virtual_aps[0], name="Secret-Boardroom")
+        tab = self.make(s, planning=False)
+        drawn = []
+        real = spv.ap_label
+
+        def spy(i, ap):
+            drawn.append(ap.name)
+            return real(i, ap)
+
+        with mock.patch.object(spv, "ap_label", spy):
+            ok, _ = self.pdf(tab, mask=True)
+            self.assertTrue(ok)
+            self.assertEqual(drawn, [])  # masked: only the numbers go into the pictures
+            ok, _ = self.pdf(tab, mask=False)  # the control: unmasked pictures do carry names
+            self.assertTrue(ok)
+        self.assertIn("Secret-Boardroom", drawn)
 
     def test_no_virtual_ap_means_no_section(self):
         s = syn.demo_survey()
