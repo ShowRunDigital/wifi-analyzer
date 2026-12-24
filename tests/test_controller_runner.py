@@ -72,11 +72,14 @@ class RunnerTests(unittest.TestCase):
 
     def test_only_one_run_at_a_time(self):
         gate = Gate()
-        r = cr.ControllerRunner(Clock())
+        clock = Clock()
+        r = cr.ControllerRunner(clock)
         self.assertIsNotNone(r.start(gate, ()))
         self.assertTrue(gate.entered.wait(30))
         self.assertTrue(r.busy())
+        clock.t += 100  # long enough that only the run in progress can be the reason
         self.assertIsNone(r.start(lambda: cc.RawFetch({}), ()))  # refused, not queued
+        self.assertIsNone(r.start(lambda: cc.RawFetch({}), (), auto=True))
         gate.release.set()
         self.assertEqual(len(wait_for(r)), 1)
         self.assertEqual(r.poll(), [])
