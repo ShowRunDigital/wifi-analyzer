@@ -1,0 +1,58 @@
+name: build
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      # One native command per step: under pwsh only the last command's exit code
+      # fails a multi-line step, so earlier failures would be masked.
+      - name: Install ruff
+        run: python -m pip install ruff==0.17.6
+
+      - name: Lint
+        run: python -m ruff check wifi_analyzer tests wifi_analyzer_app.py
+
+      - name: Format check
+        run: python -m ruff format --check wifi_analyzer tests wifi_analyzer_app.py
+
+      - name: Unit tests
+        run: python -B -m unittest discover -s tests
+
+      - name: Install PyInstaller
+        run: python -m pip install pyinstaller==6.22.3
+
+      - name: Build one-file windowed exe
+        run: python -m PyInstaller --onefile --windowed --name WiFiAnalyzer wifi_analyzer_app.py
+
+      - name: Self-test the built exe
+        shell: pwsh
+        run: |
+          # A windowed exe returns at once in some shells, so start it and wait explicitly.
+          $exe = Join-Path $PWD 'dist\WiFiAnalyzer.exe'
+          $report = Join-Path $env:RUNNER_TEMP 'selftest.txt'
+          if (Test-Path $report) { Remove-Item -LiteralPath $report }
+          $p = Start-Process -FilePath $exe -ArgumentList '--self-test', '--report', $report -Wait -PassThru
+          if (Test-Path $report) { Get-Content -LiteralPath $report } else { Write-Host 'No report file was written.' }
+          if ($p.ExitCode -ne 0) { throw "Self-test exited with code $($p.ExitCode)" }
+          if (-not (Test-Path $report)) { throw 'Self-test wrote no report' }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: WiFiAnalyzer
+          path: dist/WiFiAnalyzer.exe
+          if-no-files-found: error

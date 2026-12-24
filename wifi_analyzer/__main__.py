@@ -1,0 +1,87 @@
+"""Command line entry. --help and --self-test never import tkinter or need Windows."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from . import __version__, selftest
+from . import synthetic as syn
+
+
+def _write(stream, text: str) -> None:
+    """Write to a stream that may be None (a --windowed exe has no console)."""
+    if stream is None:
+        return
+    try:
+        stream.write(text)
+        stream.flush()
+    except OSError:
+        pass
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="wifi_analyzer",
+        description=(
+            "Windows Wi-Fi analyzer: nearby networks, channel overlap and connection "
+            "history. Read-only: it never connects, disconnects or changes profiles."
+        ),
+    )
+    p.add_argument(
+        "--demo", action="store_true", help="run the full UI from synthetic data (any OS)"
+    )
+    p.add_argument(
+        "--self-test",
+        action="store_true",
+        help="no window: check parsing, export and monitoring on synthetic data; exit 0 or 1",
+    )
+    p.add_argument(
+        "--report",
+        metavar="FILE",
+        help="with --self-test: also write the result lines to FILE (useful for a windowed exe)",
+    )
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.report and not args.self_test:
+        parser.error("--report only works together with --self-test")
+
+    if args.self_test:
+        ok, lines = selftest.run()
+        text = "\n".join(lines) + "\n"
+        _write(sys.stdout, text)
+        if args.report:
+            try:
+                Path(args.report).write_text(text, encoding="utf-8")
+            except OSError as exc:
+                _write(sys.stderr, f"Could not write the report file: {exc.strerror or exc}\n")
+                return 1
+        return 0 if ok else 1
+
+    try:
+        from . import ui
+    except ImportError as exc:
+        _write(
+            sys.stderr,
+            "The window needs tkinter, which is not available in this Python "
+            f"({exc.name or exc}). Use --self-test, or install Python with Tcl/Tk.\n",
+        )
+        return 1
+
+    if args.demo:
+        source = syn.DemoSource()
+    else:
+        from .wlan_api import WlanSource
+
+        source = WlanSource()
+    return ui.run(source, demo=args.demo)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
