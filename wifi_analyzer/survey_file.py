@@ -23,7 +23,7 @@ from . import parse
 from . import survey_model as sm
 
 FORMAT = "wfsurvey"
-SCHEMA = 2  # 2 (0.4.0) adds "requirement" and "ap_names"; schema 1 files still open
+SCHEMA = 3  # 2 (0.4.0) adds "requirement", "ap_names"; 3 (0.5.0) adds "ap_positions"; older open
 EXTENSION = ".wfsurvey"
 
 MAX_FILE_BYTES = 64 * 1024 * 1024
@@ -205,12 +205,27 @@ def _ap_names(raw: Any) -> dict[str, str]:
     return out
 
 
+def _ap_positions(raw: Any, plan: sm.Plan) -> dict[str, tuple[float, float]]:
+    if not isinstance(raw, dict) or len(raw) > sm.MAX_AP_POSITIONS:
+        _fail(f"The AP positions must be an object of at most {sm.MAX_AP_POSITIONS} entries.")
+    out: dict[str, tuple[float, float]] = {}
+    for bssid, pos in raw.items():
+        if not isinstance(bssid, str) or not _BSSID.fullmatch(bssid):
+            _fail("An AP position needs a BSSID that looks like 02:00:00:00:00:0a.")
+        doc = _obj(pos, "An AP position", ("x", "y"))
+        out[bssid] = (
+            _num(doc["x"], "An AP position's x", 0.0, float(plan.width)),
+            _num(doc["y"], "An AP position's y", 0.0, float(plan.height)),
+        )
+    return out
+
+
 def survey_from_doc(doc: Any) -> sm.Survey:
     root = _obj(
         doc,
         "The file",
         ("format", "schema", "plan", "scale", "points"),
-        ("level_dbm", "radius_m", "requirement", "ap_names"),
+        ("level_dbm", "radius_m", "requirement", "ap_names", "ap_positions"),
     )
     if root["format"] != FORMAT:
         _fail("This is not a Wi-Fi Analyzer survey file.")
@@ -225,6 +240,8 @@ def survey_from_doc(doc: Any) -> sm.Survey:
     if schema < 1:
         _fail("The file's schema version is not valid.")
     if schema < 2 and ("requirement" in root or "ap_names" in root):
+        _fail("The file has fields that its schema version does not have.")
+    if schema < 3 and "ap_positions" in root:
         _fail("The file has fields that its schema version does not have.")
     plan = _plan(root["plan"])
     points_raw = root["points"]
@@ -259,6 +276,7 @@ def survey_from_doc(doc: Any) -> sm.Survey:
         ),
         requirement=requirement,
         ap_names=_ap_names(root.get("ap_names", {})),
+        ap_positions=_ap_positions(root.get("ap_positions", {}), plan),
     )
     survey.mark_clean()
     return survey
@@ -310,6 +328,7 @@ def survey_to_doc(survey: sm.Survey) -> dict[str, Any]:
             "cochannel_dbm": survey.requirement.cochannel_dbm,
         },
         "ap_names": dict(survey.ap_names),
+        "ap_positions": {b: {"x": x, "y": y} for b, (x, y) in survey.ap_positions.items()},
         "points": [
             {
                 "x": p.x,

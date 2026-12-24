@@ -96,7 +96,7 @@ class ShowResultsTests(ResultsCase):
     def test_opening_an_old_schema_1_file_then_showing_results(self):
         doc = json.loads(survey_file.dumps(syn.demo_survey()))
         doc["schema"] = 1
-        del doc["requirement"], doc["ap_names"]
+        del doc["requirement"], doc["ap_names"], doc["ap_positions"]
         doc["level_dbm"] = -71
         path = self.dir / "old.wfsurvey"
         path.write_text(json.dumps(doc), encoding="utf-8")

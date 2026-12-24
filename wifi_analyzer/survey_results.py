@@ -41,8 +41,9 @@ from PySide6.QtWidgets import (
 )
 
 from . import analysis as an
-from . import export, report, theme
+from . import export, report, survey_aps, theme
 from . import heatmap as hm
+from . import survey_compare as sc
 from . import survey_model as sm
 
 if TYPE_CHECKING:
@@ -77,6 +78,31 @@ def profile_for(req: sm.Requirement) -> str:
         ):
             return name
     return sm.PROFILE_CUSTOM
+
+
+def share_cells(row: sc.ShareRow) -> tuple[str, str, str, str]:
+    """Before, after, change and result of one comparison row, as table text."""
+    if row.before_pct is None or row.after_pct is None or row.change_pp is None:
+        return "-", "-", "-", row.verdict
+    return (
+        f"{row.before_pct:.1f} % of {row.common_m2 or 0:.0f} sq m",
+        f"{row.after_pct:.1f} %",
+        f"{row.change_pp:+.1f} points",
+        row.verdict,
+    )
+
+
+def position_text(s: sm.Survey, pos: survey_aps.ApPosition | None) -> str:
+    """Where an AP is, in the user's unit from the plan's top left, with how it is known."""
+    if pos is None:
+        return "-"
+    ppm = s.scale.px_per_m
+    where = (
+        f"{s.scale.format_length(pos.x / ppm)}, {s.scale.format_length(pos.y / ppm)}"
+        if ppm
+        else f"{pos.x:.0f}, {pos.y:.0f} px"
+    )
+    return f"{where} ({survey_aps.basis_text(pos)})"
 
 
 def findings_text(a: an.Analysis) -> str:
@@ -255,7 +281,7 @@ class ResultsPanel(QWidget):
         split.setStretchFactor(1, 3)
         self.split = split
         self.tabs.addTab(split, "Results and findings")
-        self.inventory = QTableWidget(0, 8)
+        self.inventory = QTableWidget(0, 9)
         self.inventory.setHorizontalHeaderLabels(
             [
                 "AP",
@@ -266,11 +292,18 @@ class ResultsPanel(QWidget):
                 "Channel",
                 "Strongest",
                 "Points heard",
+                "Position",
             ]  # fmt: skip
         )
         self._tame(self.inventory)
+        head = self.inventory.horizontalHeader()
+        for c in range(8):
+            head.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
+        head.setSectionResizeMode(8, QHeaderView.ResizeMode.Stretch)
+        head.setMinimumSectionSize(40)
         self.inventory.setAccessibleName("Access point inventory")
         self.tabs.addTab(self.inventory, "Access points")
+        self.tabs.addTab(self._build_comparison_tab(), "Comparison")
         col.addWidget(self.tabs, 1)
 
         grid2 = QGridLayout()
@@ -292,6 +325,30 @@ class ResultsPanel(QWidget):
         col.addLayout(grid2)
         col.addWidget(_label(PRIVACY_HINT, muted=True, wrap=True))
 
+    def _build_comparison_tab(self) -> QWidget:
+        """A scrolling page: the table is shown in full and the page scrolls instead."""
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        page = QWidget()
+        scroll.setWidget(page)
+        pl = QVBoxLayout(page)
+        pl.setContentsMargins(0, GRID, GRID, 0)
+        pl.setSpacing(GRID // 2)
+        self.cmp_status = _label("", wrap=True)
+        pl.addWidget(self.cmp_status)
+        self.cmp_table = QTableWidget(0, 5)
+        self.cmp_table.setHorizontalHeaderLabels(
+            ["Requirement", "Before: share of common area", "After", "Change", "Result"]
+        )
+        self._tame(self.cmp_table)
+        self.cmp_table.setAccessibleName("Comparison of what each walk meets")
+        pl.addWidget(self.cmp_table)
+        self.cmp_note = _label("", muted=True, wrap=True)
+        pl.addWidget(self.cmp_note)
+        pl.addStretch(1)
+        return scroll
+
     @staticmethod
     def _tame(table: QTableWidget) -> None:
         table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -306,6 +363,7 @@ class ResultsPanel(QWidget):
         """Show the survey the tab now holds: its requirement, and no result yet."""
         self._gen += 1  # a running calculation was for the previous survey
         self.analysis = None
+        self.comparison_changed()
         self._set_widgets(self.requirement)
         self._set_busy(False)
         self._clear_views()
@@ -381,7 +439,7 @@ class ResultsPanel(QWidget):
         self.tab.survey.set_requirement(req)
         if req.primary_dbm != old.primary_dbm:
             self.tab.sync_level(req.primary_dbm)  # the map's pass level follows the requirement
-        self._stale()
+        self._stale()  # the comparison judges the same requirement, so it is redone too
 
     def _on_numbers(self, on: bool) -> None:
         self.tab.view.show_numbers = on
@@ -392,12 +450,15 @@ class ResultsPanel(QWidget):
         self.tab.view.show_numbers = self.numbers_box.isChecked()
         self.refresh()
 
-    def survey_changed(self) -> None:
-        """The survey's points, scale, radius or names changed under an open or closed page."""
-        self._stale()
+    def survey_changed(self, compare: bool = True) -> None:
+        """The survey's points, scale, radius or names changed under an open or closed page.
+        `compare=False` for a change a comparison does not depend on (an AP position)."""
+        self._stale(compare)
 
-    def _stale(self) -> None:
+    def _stale(self, compare: bool = True) -> None:
         """Results no longer match the survey. Recalculate soon if the page is on screen."""
+        if compare:
+            self.tab.compare_stale()
         self._gen += 1
         if self.busy:
             self._set_busy(False)
@@ -482,6 +543,51 @@ class ResultsPanel(QWidget):
         self._debounce.stop()
 
     # ------------------------------------------------------------------ showing
+    def comparison_changed(self) -> None:
+        """Show the comparison the tab holds (or that there is none, or that it is out of date)."""
+        tab = self.tab
+        cmp = tab.comparison
+        self.cmp_table.setRowCount(0)
+        self.cmp_table.setFixedHeight(self.cmp_table.horizontalHeader().height() + 4)
+        self.cmp_note.setText("")
+        if tab.other is None:
+            self.cmp_status.setText(
+                "No comparison. Use Compare with... on the map page to load another survey of "
+                "the same plan."
+            )
+            return
+        if cmp is None:
+            self.cmp_status.setText("The comparison is being calculated...")
+            return
+        before_name, after_name = (
+            (tab.other_name, "the open survey")
+            if tab.other_is_before
+            else ("the open survey", tab.other_name)
+        )
+        self.cmp_status.setText(
+            f"Before: {before_name}. After: {after_name}. Judged against the open survey's "
+            f"requirement ({cmp.requirement.profile}), over the area both walks measured "
+            f"within {cmp.after.scale.format_length(cmp.radius_m)} of a point."
+        )
+        self.cmp_table.setRowCount(len(cmp.shares))
+        for r, row in enumerate(cmp.shares):
+            self.cmp_table.setItem(r, 0, QTableWidgetItem(f"{row.title}: {row.rule}"))
+            for col, text in enumerate(share_cells(row), start=1):
+                self.cmp_table.setItem(r, col, QTableWidgetItem(text))
+        self.cmp_table.resizeRowsToContents()
+        self.cmp_table.setFixedHeight(
+            self.cmp_table.horizontalHeader().height()
+            + 4
+            + sum(self.cmp_table.rowHeight(r) for r in range(len(cmp.shares)))
+        )
+        self.cmp_note.setText(
+            sc.RULE_TEXT
+            + " Shares are rounded down. A change is called improved or worse only if it "
+            f"holds with the walks judged {sc.NOISE_BAND_DB:g} dB apart in the unfavourable "
+            "direction; the co-channel count has no dB margin, so its change is shown but "
+            "not rated." + (f" {cmp.note}" if cmp.note else "")
+        )
+
     def _show(self, a: an.Analysis) -> None:
         s = a.snapshot
         self._update_buttons()
@@ -530,6 +636,7 @@ class ResultsPanel(QWidget):
         self._give_table_room()
         QTimer.singleShot(0, self._give_table_room)  # again once the layout has settled
         self.inventory.setRowCount(len(a.inventory))
+        placed = {p.number: p for p in a.positions}
         for r, e in enumerate(a.inventory):
             more = f" (+{len(e.bssids) - 1})" if len(e.bssids) > 1 else ""
             cells = (
@@ -541,6 +648,7 @@ class ResultsPanel(QWidget):
                 "?" if e.channel is None else str(e.channel),
                 f"{e.strongest_dbm} dBm (point {e.strongest_point})",
                 str(e.points_heard),
+                position_text(s, placed.get(e.number)),
             )
             for col, text in enumerate(cells):
                 self.inventory.setItem(r, col, QTableWidgetItem(text))
@@ -572,12 +680,19 @@ class ResultsPanel(QWidget):
             )
             return False
         assert self.analysis is not None
+        if self.tab.comparison_pending():
+            self.status.setText(
+                "The report was not saved: the comparison is out of date or still being "
+                "calculated. Save again when it is done."
+            )
+            return False
         options = report.ReportOptions(mask=self.mask_box.isChecked())
         self.status.setText(f"Writing {Path(path).name}. This takes a few seconds...")
         self.status.repaint()
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            pages = report.write_pdf(path, self.analysis, options)
+            extra = {} if self.tab.comparison is None else {"comparison": self.tab.comparison}
+            pages = report.write_pdf(path, self.analysis, options, **extra)
         except report.ReportError as exc:
             self.tab.prompts.error(self.tab, "Save report", str(exc))
             self.status.setText("The report was not saved.")

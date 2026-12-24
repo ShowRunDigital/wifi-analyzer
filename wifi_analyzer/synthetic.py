@@ -277,11 +277,16 @@ def _wall_crossings(x0: float, x1: float) -> int:
     return sum(1 for wall in _WALLS_X if lo < wall < hi)
 
 
-def demo_scan_at(x_m: float, y_m: float, epoch: float) -> parse.ScanResult:
+def demo_scan_at(
+    x_m: float,
+    y_m: float,
+    epoch: float,
+    aps: list[tuple[bytes, int, int, int, float, float]] | None = None,
+) -> parse.ScanResult:
     """Synthetic scan for a spot on the demo plan: log-distance loss plus a loss per wall."""
     items = []
     stamp = int(epoch * 1e7) + _FILETIME_OFFSET
-    for i, (ssid, last, khz, ref, ax, ay) in enumerate(_SURVEY_APS):
+    for i, (ssid, last, khz, ref, ax, ay) in enumerate(_SURVEY_APS if aps is None else aps):
         d = max(math.hypot(x_m - ax, y_m - ay), 1.0)
         rssi = (
             ref
@@ -306,33 +311,70 @@ def demo_scan_at(x_m: float, y_m: float, epoch: float) -> parse.ScanResult:
     return parse.ScanResult(res.records, "Demo data (synthetic)", res.truncated)
 
 
-def demo_survey() -> sm.Survey:
-    """A finished synthetic survey on the demo plan, as if someone had walked it."""
-    epoch = 1_750_000_000.0
+def _walk(
+    aps: list[tuple[bytes, int, int, int, float, float]],
+    epoch: float,
+    skip: Callable[[float, float], bool],
+    extra: list[tuple[float, float]],
+    radius_m: float,
+) -> sm.Survey:
+    """A serpentine walk of the demo plan (3 m between points), then `extra` points."""
     points: list[sm.Point] = []
     n = 0
+
+    def measure(xm: float, ym: float) -> None:
+        nonlocal n
+        res = demo_scan_at(xm, ym, epoch + 10 * n, aps)
+        got = survey_measure.readings_from_records(res.records, epoch + 10 * n, epoch + 10 * n)
+        points.append(
+            sm.Point(
+                xm * DEMO_PX_PER_M,
+                ym * DEMO_PX_PER_M,
+                epoch + 10 * n,
+                got.readings,
+                got.ignored_old,
+                got.age_unknown,
+            )
+        )
+        n += 1
+
     for row, y in enumerate(range(0, 6)):
         ym = 1.5 + 3.0 * y
         xs = [1.5 + 3.0 * x for x in range(10)]
         for xm in xs if row % 2 == 0 else reversed(xs):
-            if xm >= 21 and ym >= 10.5:
-                continue  # nobody walked into the far corner: stays unpainted
-            res = demo_scan_at(xm, ym, epoch + 10 * n)
-            got = survey_measure.readings_from_records(res.records, epoch + 10 * n, epoch + 10 * n)
-            points.append(
-                sm.Point(
-                    xm * DEMO_PX_PER_M,
-                    ym * DEMO_PX_PER_M,
-                    epoch + 10 * n,
-                    got.readings,
-                    got.ignored_old,
-                    got.age_unknown,
-                )
-            )
-            n += 1
+            if not skip(xm, ym):
+                measure(xm, ym)
+    for xm, ym in extra:
+        measure(xm, ym)
     return sm.Survey(
         plan=sm.Plan(DEMO_PLAN_W, DEMO_PLAN_H, demo_plan_png()),
         scale=sm.Scale(DEMO_PX_PER_M, sm.UNIT_M),
         points=points,
-        radius_m=5.0,
+        radius_m=radius_m,
+    )
+
+
+def demo_survey() -> sm.Survey:
+    """A finished synthetic survey on the demo plan, as if someone had walked it."""
+    # nobody walked into the far corner: it stays unpainted
+    return _walk(_SURVEY_APS, 1_750_000_000.0, lambda xm, ym: xm >= 21 and ym >= 10.5, [], 5.0)
+
+
+def demo_survey_after() -> sm.Survey:
+    """The same plan walked again after settings changed (synthetic, for --demo): the AP at
+    (5, 5) m was turned up 8 dB, the one at (25, 5) m down 8 dB, and the walk differs a little:
+    the far left corner was skipped (so it is 'not comparable') and the far right corner,
+    unwalked before, was measured."""
+    aps = list(_SURVEY_APS)
+    for i, (ssid, last, khz, ref, ax, ay) in enumerate(aps):
+        if last == 0x10:
+            aps[i] = (ssid, last, khz, ref + 8, ax, ay)
+        elif last == 0x12:
+            aps[i] = (ssid, last, khz, ref - 8, ax, ay)
+    return _walk(
+        aps,
+        1_750_000_000.0 + 14 * 86400,
+        lambda xm, ym: xm <= 4.5 and ym >= 13.5,
+        [(22.5, 13.5), (25.5, 13.5), (28.5, 13.5), (22.5, 16.5), (25.5, 16.5)],
+        5.0,
     )

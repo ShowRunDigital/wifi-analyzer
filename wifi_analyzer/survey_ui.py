@@ -17,32 +17,40 @@ from pathlib import Path
 from PySide6.QtCore import QBuffer, QByteArray, QEventLoop, QIODevice, Qt, QTimer
 from PySide6.QtGui import QImage, QImageReader, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from . import apnames, export, survey_file, survey_measure, theme
+from . import analysis as an
+from . import apnames, export, survey_aps, survey_file, survey_measure, theme
 from . import heatmap as hm
+from . import survey_compare as sc
 from . import survey_model as sm
 from .parse import ScanResult
+from .survey_compare_runner import CompareRunner
 from .survey_results import ResultsPanel
 from .survey_view import LegendWidget, SurveyView
 from .wlan_api import WlanError, open_location_settings
 
 GRID = 8
+DIFF_PREFIX = "diff:"
+COMPARE_DEBOUNCE_MS = 350
 MEASURE_TIMEOUT_S = 60.0
 MAX_IMAGE_FILE_BYTES = 100 * 1024 * 1024
 MAX_IMAGE_SOURCE_PIXELS = 64_000_000
@@ -132,6 +140,12 @@ class Prompts:
     def open_survey(self, parent: QWidget) -> str | None:
         path, _ = QFileDialog.getOpenFileName(
             parent, "Open survey", "", "Wi-Fi survey (*.wfsurvey)"
+        )
+        return path or None
+
+    def open_compare(self, parent: QWidget) -> str | None:
+        path, _ = QFileDialog.getOpenFileName(
+            parent, "Compare with another survey", "", "Wi-Fi survey (*.wfsurvey)"
         )
         return path or None
 
@@ -239,9 +253,10 @@ class Prompts:
         box.exec()
 
 
-def _label(text: str, muted: bool = False) -> QLabel:
+def _label(text: str, muted: bool = False, wrap: bool = False) -> QLabel:
     lab = theme.MutedLabel(text) if muted else QLabel(text)
     lab.setTextFormat(Qt.TextFormat.PlainText)
+    lab.setWordWrap(wrap)
     return lab
 
 
@@ -252,6 +267,7 @@ class SurveyTab(QWidget):
         prompts: Prompts | None = None,
         clock: Callable[[], float] = time.time,
         survey: sm.Survey | None = None,
+        demo_other: Callable[[], sm.Survey] | None = None,
     ) -> None:
         super().__init__()
         self.scan_fn = scan_fn
@@ -266,10 +282,25 @@ class SurveyTab(QWidget):
         self._exporting = False  # export_png is waiting for the heatmap
         self._thread: threading.Thread | None = None  # the last scan worker, maybe still running
         self._scale_points: list[tuple[float, float]] = []
+        self.demo_other = demo_other  # --demo: a second synthetic walk to compare with
+        self.other: sm.Survey | None = None  # the survey loaded with "Compare with..."
+        self.other_name = ""
+        self.other_is_before = True  # the open survey is the AFTER walk unless swapped
+        self.comparison: sc.Comparison | None = None
+        self._compare_runner = CompareRunner()
+        self._compare_pick_layer = False  # show the difference layer when the first one is ready
+        self._positions: tuple[survey_aps.ApPosition, ...] = ()
         self._build()
         self._timer = QTimer(self)
         self._timer.setInterval(100)
         self._timer.timeout.connect(self.poll)
+        self._compare_timer = QTimer(self)
+        self._compare_timer.setInterval(100)
+        self._compare_timer.timeout.connect(self.poll_compare)
+        self._compare_debounce = QTimer(self)
+        self._compare_debounce.setSingleShot(True)
+        self._compare_debounce.setInterval(COMPARE_DEBOUNCE_MS)
+        self._compare_debounce.timeout.connect(self._start_compare)
         self._load_into_ui()
 
     # ------------------------------------------------------------------ layout
@@ -310,6 +341,9 @@ class SurveyTab(QWidget):
         self.layer_box = QComboBox()
         for info in hm.LAYERS.values():
             self.layer_box.addItem(info.title, info.kind)
+        for kind in sc.DIFF_KINDS:
+            self.layer_box.addItem(f"Difference: {sc.DIFF_TITLES[kind]}", DIFF_PREFIX + kind)
+        self._enable_diff_layers(False)
         self.layer_box.currentIndexChanged.connect(self._on_layer_changed)
         row.addWidget(self.layer_box)
         self.key_box = QComboBox()
@@ -345,6 +379,7 @@ class SurveyTab(QWidget):
             "Check the survey against a requirement, list findings and save a PDF report"
         )
         col.addLayout(row)
+
         self.ap_hint = _label(AP_ASSUMPTION, muted=True)
         self.ap_hint.setWordWrap(True)
         col.addWidget(self.ap_hint)
@@ -355,9 +390,18 @@ class SurveyTab(QWidget):
         self.view.hovered.connect(self._on_hover)
         self.view.working_changed.connect(self._on_working)
         self.view.failed.connect(self._on_heat_failed)
-        col.addWidget(self.view, 1)
         self.legend = LegendWidget(self.view)
-        col.addWidget(self.legend)
+        # The plan is limited by the window's height, not its width, so the tools for
+        # comparing and for AP positions sit beside the map and cost no height.
+        body = QHBoxLayout()
+        body.setSpacing(GRID)
+        left = QVBoxLayout()
+        left.setSpacing(GRID)
+        left.addWidget(self.view, 1)
+        left.addWidget(self.legend)
+        body.addLayout(left, 1)
+        body.addWidget(self._build_side_panel())
+        col.addLayout(body, 1)
 
         row = QHBoxLayout()
         row.setSpacing(GRID)
@@ -385,7 +429,70 @@ class SurveyTab(QWidget):
         QShortcut(QKeySequence.StandardKey.Undo, self, activated=self.undo)
         QShortcut(QKeySequence(Qt.Key.Key_Delete), self, activated=self.delete_selected)
 
-    def _button(self, row: QHBoxLayout, text: str, slot: Callable[[], object]) -> QPushButton:
+    def _build_side_panel(self) -> QScrollArea:
+        """Compare with another walk, and AP positions. Scrolls if the window is very short."""
+        panel = QWidget()
+        pl = QVBoxLayout(panel)
+        pl.setContentsMargins(0, 0, GRID // 2, 0)
+        pl.setSpacing(GRID // 2)
+        pl.addWidget(_label("Compare two walks"))
+        self.btn_compare = self._button(pl, "Compare with...", self.on_compare)
+        self.btn_compare.setToolTip(
+            "Load another survey of the same plan and show what got better or worse. The open "
+            "survey is the AFTER walk (use Swap if it is the earlier one)"
+        )
+        self.btn_demo_other = self._button(pl, "Demo walk", self.compare_with_demo)
+        self.btn_demo_other.setToolTip("Compare with a second, synthetic walk of the demo plan")
+        self.btn_demo_other.setVisible(self.demo_other is not None)
+        self.btn_swap = self._button(pl, "Swap before and after", self.swap_comparison)
+        self.btn_swap.setToolTip("Swap which walk is the before and which is the after")
+        self.btn_clear_cmp = self._button(pl, "Clear comparison", self.clear_comparison)
+        self.btn_clear_cmp.setToolTip("Stop comparing and forget the other survey")
+        pl.addSpacing(GRID)
+        pl.addWidget(_label("Access points"))
+        self.aps_box = QCheckBox("Show positions")
+        self.aps_box.setChecked(True)
+        self.aps_box.setToolTip(
+            "Where each AP probably is. These are ESTIMATES from where it was heard strongest "
+            "(dashed: low confidence); a hand-placed position (solid) replaces the estimate"
+        )
+        self.aps_box.toggled.connect(self._on_show_aps)
+        pl.addWidget(self.aps_box)
+        self.ap_pick = QComboBox()
+        self.ap_pick.setMinimumContentsLength(14)
+        self.ap_pick.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.ap_pick.setToolTip("The access point to place or correct by hand")
+        pl.addWidget(self.ap_pick)
+        self.btn_place_ap = self._button(pl, "Place on the plan", self.begin_place_ap)
+        self.btn_place_ap.setCheckable(True)
+        self.btn_place_ap.setToolTip("Choose an AP, press this, then click where it really is")
+        self.btn_unplace_ap = self._button(pl, "Remove placement", self.remove_ap_placement)
+        self.btn_unplace_ap.setToolTip(
+            "Remove the hand-placed position of this AP (the estimate returns)"
+        )
+        pl.addWidget(
+            _label(
+                "Diamonds: dashed is an estimate ('low' = low confidence), solid is placed by "
+                "hand.",
+                muted=True,
+                wrap=True,
+            )
+        )
+        pl.addStretch(1)
+        scroll = QScrollArea()
+        scroll.setWidget(panel)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setFixedWidth(190)
+        scroll.setAccessibleName("Comparison and access point tools")
+        return scroll
+
+    def _button(
+        self, row: QHBoxLayout | QVBoxLayout, text: str, slot: Callable[[], object]
+    ) -> QPushButton:
         btn = QPushButton(text)
         btn.clicked.connect(lambda _checked=False: slot())
         row.addWidget(btn)
@@ -403,8 +510,10 @@ class SurveyTab(QWidget):
         for box in (self.level_spin, self.radius_spin):
             box.blockSignals(False)
         self._rebuild_choices()
+        self._drop_comparison()  # a comparison belongs to the survey it was made for
         self.view.set_survey(s)
         self._apply_spec()
+        self._refresh_aps()
         self._update_buttons()
         self._show_default_hint()
         self.results.load_survey()
@@ -439,19 +548,37 @@ class SurveyTab(QWidget):
                 self.key_box.setCurrentIndex(i)
         self.key_box.setVisible(kind in (hm.NETWORK, hm.AP))
         self.ap_hint.setVisible(kind in (hm.SECOND, hm.AP_COUNT, hm.OVERLAP))
+        self.layer_box.setToolTip(
+            "A Difference layer needs a comparison (Compare with...)" if self.other is None else ""
+        )
         self.key_box.blockSignals(False)
+
+    def _diff_kind(self) -> str | None:
+        """The difference layer chosen in the layer box, or None for an ordinary layer."""
+        data = self.layer_box.currentData()
+        if isinstance(data, str) and data.startswith(DIFF_PREFIX):
+            return data[len(DIFF_PREFIX) :]
+        return None
 
     def current_spec(self) -> hm.LayerSpec:
         kind = self.layer_box.currentData()
+        if self._diff_kind() is not None:
+            kind = hm.STRONGEST  # the view's own layer is not used while a difference shows
         key = self.key_box.currentData() if kind in (hm.NETWORK, hm.AP) else ""
         return hm.LayerSpec(kind, key or "", self.survey.level_dbm)
 
     def _apply_spec(self) -> None:
-        self.view.set_spec(self.current_spec())
+        diff = self._diff_kind()
+        if diff is None:
+            self.view.set_diff(None, refresh=False)
+            self.view.set_spec(self.current_spec())
+        else:
+            self.view.set_diff(diff)
         self.legend.update()
+        self._update_buttons()
 
     def set_layer(self, kind: str, key: str = "") -> None:
-        self.layer_box.setCurrentIndex(self.layer_box.findData(kind))
+        self.layer_box.setCurrentIndex(max(self.layer_box.findData(kind), 0))
         self._rebuild_choices()
         if key:
             self.key_box.setCurrentIndex(max(self.key_box.findData(key), 0))
@@ -489,6 +616,16 @@ class SurveyTab(QWidget):
         self.btn_results.setEnabled(not busy)
         for w in (self.layer_box, self.key_box, self.level_spin, self.radius_spin):
             w.setEnabled(not self._exporting)
+        has_other = self.other is not None
+        self.btn_compare.setEnabled(not busy)
+        self.btn_demo_other.setEnabled(not busy)
+        self.btn_swap.setEnabled(has_other and not busy)
+        self.btn_clear_cmp.setEnabled(has_other and not busy)
+        has_ap = self.ap_pick.count() > 0
+        self.ap_pick.setEnabled(has_ap and not busy)
+        self.btn_place_ap.setEnabled(has_ap and not busy)
+        self.btn_unplace_ap.setEnabled(has_ap and not busy and self._placed_by_hand())
+        self.aps_box.setEnabled(not self._exporting)
 
     def say(self, text: str, location_button: bool = False) -> None:
         self.message.setText(text)
@@ -542,6 +679,10 @@ class SurveyTab(QWidget):
     def on_plan_click(self, x: float, y: float) -> None:
         if self.view.mode == "scale":
             self._scale_click(x, y)
+        elif self.view.mode == "place_ap":
+            self.place_ap_at(x, y)
+        elif self.view.mode == "diff":
+            self.say("A difference map is showing. Choose a signal layer to measure.")
         else:
             self.start_measurement(x, y)
 
@@ -549,6 +690,9 @@ class SurveyTab(QWidget):
         """Start one measurement at plan position (x, y). Returns False if it did not start."""
         if self._exporting:
             self.say("A picture is being saved. Wait for it before measuring.")
+            return False
+        if self.view.diff_kind is not None:
+            self.say("A difference map is showing. Choose a signal layer to measure.")
             return False
         if self.is_measuring():
             self.say("A measurement is already running. Stay where you are until it finishes.")
@@ -645,6 +789,7 @@ class SurveyTab(QWidget):
 
     def _after_points_changed(self) -> None:
         self.results.survey_changed()
+        self._refresh_aps()
         self._rebuild_choices()
         self.view.selected = None
         self._apply_spec()
@@ -680,6 +825,7 @@ class SurveyTab(QWidget):
     def begin_scale(self) -> None:
         if self._busy():
             return
+        self._leave_special_modes()
         self._scale_points = []
         self.view.scale_marks = []
         self.view.set_mode("scale")
@@ -726,6 +872,261 @@ class SurveyTab(QWidget):
         self.radius_spin.blockSignals(True)
         self._set_radius_spin()
         self.radius_spin.blockSignals(False)
+
+    # ------------------------------------------------------------------ AP positions
+    def _inventory(self) -> tuple[an.ApEntry, ...]:
+        hm.set_ap_names(self.survey.ap_names)
+        return an.build_inventory(an.snapshot_of(self.survey))
+
+    def _refresh_aps(self) -> None:
+        """Recompute where the APs are (estimates, or by hand) for the map and the AP list."""
+        snap = an.snapshot_of(self.survey)
+        hm.set_ap_names(snap.ap_names)
+        inv = an.build_inventory(snap)
+        self._positions = survey_aps.positions(snap, inv)
+        self.view.set_ap_marks(list(self._positions))
+        old = self.ap_pick.currentData()
+        self.ap_pick.blockSignals(True)
+        self.ap_pick.clear()
+        for e in inv:
+            ch = "?" if e.channel is None else str(e.channel)
+            name = f" {e.name}" if e.name else ""
+            self.ap_pick.addItem(f"AP {e.number}{name}  ch {ch}  {e.strongest_dbm} dBm", e.bssids)
+        if old is not None:
+            for i in range(self.ap_pick.count()):
+                if set(self.ap_pick.itemData(i)) & set(old):
+                    self.ap_pick.setCurrentIndex(i)
+                    break
+        self.ap_pick.blockSignals(False)
+        self._update_buttons()
+
+    def _picked_bssids(self) -> tuple[str, ...] | None:
+        data = self.ap_pick.currentData()
+        return tuple(data) if data else None
+
+    def _placed_by_hand(self) -> bool:
+        bssids = self._picked_bssids()
+        return bool(bssids) and any(b in self.survey.ap_positions for b in bssids or ())
+
+    def _on_show_aps(self, on: bool) -> None:
+        self.view.show_aps = on
+        self.view.update()
+        self.legend.update()
+
+    def _leave_special_modes(self) -> None:
+        """Placing an AP and a difference map both take over the map clicks; scale setting and
+        placing need the plain map."""
+        self.btn_place_ap.setChecked(False)
+        if self._diff_kind() is not None:
+            self.layer_box.setCurrentIndex(self.layer_box.findData(hm.STRONGEST))
+        if self.view.mode == "place_ap":
+            self.view.set_mode("measure")
+
+    def begin_place_ap(self) -> None:
+        if self._busy() or not self.btn_place_ap.isChecked():
+            self.view.set_mode("measure" if self.view.diff_kind is None else "diff")
+            self.say("Placing cancelled.")
+            return
+        bssids = self._picked_bssids()
+        if not bssids:
+            self.btn_place_ap.setChecked(False)
+            self.say("No access point has been heard yet, so there is none to place.")
+            return
+        if self._diff_kind() is not None:
+            self.layer_box.setCurrentIndex(self.layer_box.findData(hm.STRONGEST))
+        self.view.set_mode("place_ap")
+        self.say(
+            f"{self.ap_pick.currentText()}: click on the plan where this access point really "
+            "is. Press Place again to cancel."
+        )
+
+    def place_ap_at(self, x: float, y: float) -> bool:
+        """Record that the picked AP is at plan position (x, y), by hand."""
+        bssids = self._picked_bssids()
+        if not bssids or not (
+            0 <= x <= self.survey.plan.width and 0 <= y <= self.survey.plan.height
+        ):
+            return False
+        for b in bssids[1:]:  # one radio, one position: drop any older placement of its BSSIDs
+            self.survey.clear_ap_position(b)
+        self.survey.set_ap_position(bssids[0], x, y)
+        self.btn_place_ap.setChecked(False)
+        self.view.set_mode("measure")
+        self.results.survey_changed(compare=False)
+        self._refresh_aps()
+        self.say(f"{self.ap_pick.currentText()} placed by hand. It is saved in the survey file.")
+        return True
+
+    def remove_ap_placement(self) -> bool:
+        bssids = self._picked_bssids() or ()
+        removed = [self.survey.clear_ap_position(b) for b in bssids]
+        if not any(removed):
+            self.say("That access point was not placed by hand.")
+            return False
+        self.results.survey_changed(compare=False)
+        self._refresh_aps()
+        self.say("The hand placement was removed; the estimate is shown again.")
+        return True
+
+    # ----------------------------------------------------------------- comparison
+    def _enable_diff_layers(self, on: bool) -> None:
+        model = self.layer_box.model()
+        for i in range(self.layer_box.count()):
+            data = self.layer_box.itemData(i)
+            if isinstance(data, str) and data.startswith(DIFF_PREFIX):
+                item = model.item(i)  # type: ignore[attr-defined]
+                item.setEnabled(on)
+
+    def compare_token(self) -> tuple:
+        """Everything a comparison depends on. If it differs from a comparison's own token,
+        that comparison describes something other than what is open now."""
+        s = self.survey
+        return (
+            id(s),
+            s.plan,
+            s.scale,
+            s.radius_m,
+            tuple(s.points),
+            s.requirement,
+            tuple(sorted(s.ap_names.items())),
+            id(self.other),
+            self.other_is_before,
+        )
+
+    def comparison_pending(self) -> bool:
+        """A comparison is wanted but the one on hand is missing or is not for what is open."""
+        if self.other is None:
+            return False
+        return self.comparison is None or self.comparison.token != self.compare_token()
+
+    def on_compare(self) -> None:
+        if self._busy():
+            return
+        path = self.prompts.open_compare(self)
+        if path:
+            self.compare_with_file(path)
+
+    def compare_with_file(self, path: Path | str) -> bool:
+        """Load another survey (checked like any survey file) and compare the open one with it."""
+        try:
+            other = survey_file.load_survey(path)
+            check_plan_decodes(other.plan)
+        except survey_file.SurveyFileError as exc:
+            self.prompts.error(self, "Compare with", f"This file was not used: {exc}")
+            return False
+        return self.set_other(other, Path(path).name)
+
+    def compare_with_demo(self) -> bool:
+        if self.demo_other is None:
+            return False
+        # the open demo survey is the walk before; the second demo walk is the one after
+        return self.set_other(self.demo_other(), "the demo walk", other_is_before=False)
+
+    def set_other(self, other: sm.Survey, name: str, other_is_before: bool = True) -> bool:
+        problem = sc.alignment_problem(self.survey, other)
+        if problem is not None:
+            self.prompts.error(
+                self, "Compare with", f"These two surveys were not compared. {problem}"
+            )
+            return False
+        self.other, self.other_name = other, name
+        self.other_is_before = other_is_before
+        self._enable_diff_layers(True)
+        self._rebuild_choices()
+        self._compare_pick_layer = True
+        self._start_compare()
+        self._update_buttons()
+        return True
+
+    def swap_comparison(self) -> None:
+        if self.other is None or self._busy():
+            return
+        self.other_is_before = not self.other_is_before
+        self._start_compare()
+
+    def clear_comparison(self) -> None:
+        if self.other is None:
+            return
+        self._drop_comparison()
+        self.say("The comparison was cleared.")
+
+    def _drop_comparison(self) -> None:
+        """Forget the other survey and any comparison, and leave a difference layer."""
+        self._compare_runner.cancel()
+        self._compare_debounce.stop()
+        self._compare_timer.stop()
+        self.other, self.other_name, self.comparison = None, "", None
+        self.other_is_before = True
+        self._compare_pick_layer = False
+        was_diff = self._diff_kind() is not None
+        self._enable_diff_layers(False)
+        if was_diff:
+            self.layer_box.setCurrentIndex(self.layer_box.findData(hm.STRONGEST))
+        self.view.set_comparison(None)
+        self._rebuild_choices()
+        self.results.comparison_changed()
+        self._update_buttons()
+
+    def compare_stale(self) -> None:
+        """The open survey changed: a comparison made before no longer describes it."""
+        if self.other is None:
+            return
+        self._compare_runner.cancel()
+        self.comparison = None
+        self.view.set_comparison(None)
+        self.results.comparison_changed()
+        self.say("The comparison is out of date; recalculating...")
+        self._compare_debounce.start()
+
+    def _start_compare(self) -> None:
+        other = self.other
+        if other is None:
+            return
+        cur = an.snapshot_of(self.survey)
+        oth = an.snapshot_of(other)
+        before, after = (oth, cur) if self.other_is_before else (cur, oth)
+        self.comparison = None
+        self.view.set_comparison(None)
+        self.results.comparison_changed()
+        self._compare_runner.start(
+            before, after, self.survey.requirement, self.survey.ap_names, self.compare_token()
+        )
+        self.say(
+            "Calculating the comparison. Both walks are mapped exactly, so it can take a moment."
+        )
+        self._compare_timer.start()
+
+    def poll_compare(self) -> None:
+        """Take a finished comparison from the worker (a timer calls this; tests may too)."""
+        for gen, got, error in self._compare_runner.poll():
+            if gen != self._compare_runner.generation or self.other is None:
+                continue
+            if got is None:
+                self.other, self.other_name = None, ""
+                self._enable_diff_layers(False)
+                self.prompts.error(self, "Compare with", error)
+                self._update_buttons()
+                continue
+            self.comparison = got
+            self.view.set_comparison(got)
+            roles = (
+                f"before: {self.other_name}, after: the open survey"
+                if self.other_is_before
+                else f"before: the open survey, after: {self.other_name}"
+            )
+            self.results.comparison_changed()
+            if self._compare_pick_layer:
+                self._compare_pick_layer = False
+                self.set_layer(DIFF_PREFIX + hm.STRONGEST)
+            self._apply_spec()
+            self.view.update()
+            self.say(
+                f"Comparison ready ({roles}): after minus before, over what both walks measured "
+                f"within {self.survey.scale.format_length(got.radius_m)}. "
+                f"Up to {sc.NOISE_BAND_DB:g} dB is counted as unchanged."
+            )
+        if not self._compare_runner.busy() and self.comparison is not None:
+            self._compare_timer.stop()
 
     # -------------------------------------------------------------- plan, files
     def confirm_discard(self, action: str) -> bool:
@@ -864,6 +1265,7 @@ class SurveyTab(QWidget):
         heard = {r.bssid for p in self.survey.points for r in p.readings}
         matched = sum(1 for b in names if b in heard)
         self.results.survey_changed()
+        self._refresh_aps()
         self._rebuild_choices()
         self._apply_spec()
         self.say(
@@ -909,6 +1311,11 @@ class SurveyTab(QWidget):
                 if not self.message.text().startswith("The heatmap could not"):
                     self.say("The picture was not saved: the heatmap calculation was stopped.")
                 return False
+        if self.view.grid is None and self.view.grid_expected():
+            # stopped or failed earlier: a picture now would show the plan with no heatmap
+            if not self.message.text().startswith("The heatmap could not"):
+                self.say("The picture was not saved: the heatmap calculation was stopped.")
+            return False
         image = self.view.render_export()
         if not image.save(str(path), "PNG"):
             self.prompts.error(self, "Export heatmap", "Could not write the picture.")
@@ -958,3 +1365,6 @@ class SurveyTab(QWidget):
         self.view.cancel_compute()
         self._stop.set()
         self._timer.stop()
+        self._compare_runner.cancel()
+        self._compare_timer.stop()
+        self._compare_debounce.stop()

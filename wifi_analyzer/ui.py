@@ -82,6 +82,8 @@ UNVERIFIED_RATE = "unit unverified, assumed kbps"
 APP_USER_MODEL_ID = "ShowRunDigital.WiFiAnalyzer"  # no spaces; groups the taskbar button
 ICON_PATH = Path(__file__).resolve().parent / "assets" / "app.ico"
 TAB_NAMES = ("networks", "channels", "connection", "survey")
+# pictures --screenshots writes besides one per tab (each in light and dark)
+EXTRA_SHOTS = ("survey-results", "survey-compare")
 DEMO_MEASURE_S = 1.0  # how long a demo measurement takes, so the progress shows
 _NO_PARENT = QModelIndex()  # default argument for model methods
 GRID = 8  # spacing unit in px; every margin and gap is a multiple of it
@@ -548,7 +550,9 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._build_channels(), "Channels")
         self.tabs.addTab(self._build_connection(), "Connection")
         self.survey_tab = SurveyTab(
-            self._survey_scan, survey=syn.demo_survey() if self.demo else None
+            self._survey_scan,
+            survey=syn.demo_survey() if self.demo else None,
+            demo_other=syn.demo_survey_after if self.demo else None,
         )
         self.tabs.addTab(self.survey_tab, "Survey")
         body.addWidget(self.tabs, 1)
@@ -996,8 +1000,36 @@ def _grab_results(win: MainWindow, app: QApplication, path: Path) -> bool:
         tab.show_map()
 
 
+def _grab_compare(win: MainWindow, app: QApplication, path: Path) -> bool:
+    """Screenshot of the Survey tab showing the difference map of the demo walk against a
+    second demo walk, once the comparison has been calculated."""
+    tab = win.survey_tab
+    win.tabs.setCurrentIndex(TAB_NAMES.index("survey"))
+    tab.show_map()
+    if not tab.compare_with_demo():
+        sys.stderr.write("The demo comparison could not be started.\n")
+        return False
+    end = time.monotonic() + RESULTS_WAIT_S
+    while tab.comparison is None and time.monotonic() < end:
+        app.processEvents()
+        tab.poll_compare()
+        time.sleep(0.01)
+    try:
+        if tab.comparison is None:
+            sys.stderr.write("The comparison did not finish for the screenshot.\n")
+            return False
+        app.processEvents()
+        if not win.grab().save(str(path), "PNG"):
+            sys.stderr.write(f"Could not write {path}\n")
+            return False
+        return True
+    finally:
+        tab.clear_comparison()
+
+
 def render_screenshots(outdir: Path | str) -> int:
-    """Render every tab from demo data to PNG, in light and dark. Returns an exit code."""
+    """Render every tab from demo data to PNG, in light and dark, plus the survey results page
+    and the comparison of the demo walk with a second one. Returns an exit code."""
     out = Path(outdir)
     out.mkdir(parents=True, exist_ok=True)
     app = get_app()
@@ -1028,6 +1060,9 @@ def render_screenshots(outdir: Path | str) -> int:
                     return 1
             path = out / f"survey-results-{scheme}.png"
             if not _grab_results(win, app, path):
+                return 1
+            path = out / f"survey-compare-{scheme}.png"
+            if not _grab_compare(win, app, path):
                 return 1
         info = f"style: {app.style().name()}\nplatform: {app.platformName()}\n"
         (out / "info.txt").write_text(info, encoding="utf-8")

@@ -22,6 +22,8 @@ from __future__ import annotations
 import math
 import queue
 import threading
+from collections.abc import Callable
+from types import ModuleType
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
@@ -40,8 +42,23 @@ from PySide6.QtWidgets import QWidget
 
 from . import heatmap as hm
 from . import survey_model as sm
+from .survey_aps import ApPosition
+from .survey_compare import Comparison
 from .viewport import Viewport
 
+# A hook that paints on the map: (painter, viewport, style, size, mark_scale).
+Overlay = Callable[[QPainter, Viewport, "SceneStyle", QSize, float], None]
+
+
+def _scv() -> ModuleType:
+    """survey_compare_view, imported late because it imports this module."""
+    from . import survey_compare_view
+
+    return survey_compare_view
+
+
+LEGEND_HEIGHT = 90  # px; an exported picture adds EXPORT_KEY_HEIGHT for the AP diamonds
+EXPORT_KEY_HEIGHT = 20
 HIT_RADIUS_PX = 9.0
 CLICK_SLOP_PX = 5.0
 _INK_LIGHT, _INK_DARK = QColor("#191919"), QColor("#efefef")
@@ -159,6 +176,33 @@ class SceneStyle:
         self.accent = accent
 
 
+def masked_layer(
+    vp: Viewport,
+    plan: QRectF,
+    extent: QRectF,
+    image: QImage,
+    coverage: QImage | None,
+    size: QSize,
+) -> QImage:
+    """One grid picture in screen space, kept only inside the radius circles. The grid image
+    is scaled WITHOUT smoothing: every screen pixel shows exactly one cell, so a cell is never
+    blended with a neighbour. Only the radius mask (an alpha edge, no colour) is smoothed."""
+    layer = QImage(size, QImage.Format.Format_ARGB32_Premultiplied)
+    layer.fill(Qt.GlobalColor.transparent)
+    lp = QPainter(layer)
+    lp.translate(vp.ox, vp.oy)
+    lp.scale(vp.zoom, vp.zoom)
+    lp.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+    lp.setClipRect(plan)
+    lp.drawImage(extent, image)
+    if coverage is not None:
+        lp.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        lp.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+        lp.drawImage(plan, coverage)
+    lp.end()
+    return layer
+
+
 def heat_layers(
     vp: Viewport,
     plan: QRectF,
@@ -168,28 +212,11 @@ def heat_layers(
     size: QSize,
 ) -> tuple[QImage, QImage | None]:
     """The colour image and the failing-area mask in screen space, each kept only inside the
-    radius circles. The grid images are scaled WITHOUT smoothing: every screen pixel shows
-    exactly one cell, so a failing cell is never blended into a passing-looking colour. Only
-    the radius mask (an alpha edge, no colour) is drawn smoothed."""
+    radius circles (see masked_layer)."""
     extent = QRectF(0, 0, grid.cols * grid.cell_px, grid.rows * grid.cell_px)
-
-    def masked(image: QImage) -> QImage:
-        layer = QImage(size, QImage.Format.Format_ARGB32_Premultiplied)
-        layer.fill(Qt.GlobalColor.transparent)
-        lp = QPainter(layer)
-        lp.translate(vp.ox, vp.oy)
-        lp.scale(vp.zoom, vp.zoom)
-        lp.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
-        lp.setClipRect(plan)
-        lp.drawImage(extent, image)
-        if coverage is not None:
-            lp.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-            lp.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
-            lp.drawImage(plan, coverage)
-        lp.end()
-        return layer
-
-    return masked(heat[0]), None if heat[1] is None else masked(heat[1])
+    colour = masked_layer(vp, plan, extent, heat[0], coverage, size)
+    fail = None if heat[1] is None else masked_layer(vp, plan, extent, heat[1], coverage, size)
+    return colour, fail
 
 
 def _ring_order(spec: hm.LayerSpec, values: list[float], n: int) -> list[int]:
@@ -231,11 +258,16 @@ def paint_scene(
     numbers: bool = False,
     mark_scale: float = 1.0,
     scale_bar: bool = True,
+    under: Overlay | None = None,
+    over: Overlay | None = None,
+    rings: bool = True,
 ) -> None:
     """Paint the plan, the heat and the rings. With `numbers` each ring carries its point
     number (1 is the first point measured), the number a report's findings refer to.
     `mark_scale` enlarges rings, numbers and the scale bar for a picture that will be shown
-    smaller than it is drawn."""
+    smaller than it is drawn. `under` is painted on the plan where the heat goes (instead of
+    it, for a difference map) and `over` on top of the rings (AP positions); `rings=False`
+    leaves the rings and numbers to them."""
     ms = mark_scale
     plan = QRectF(0, 0, survey.plan.width, survey.plan.height)
     p.save()
@@ -265,6 +297,8 @@ def paint_scene(
     p.drawRect(plan)
     p.restore()
 
+    if under is not None:
+        under(p, vp, style, size, ms)
     if heat is not None and grid is not None:
         if coverage is None:
             coverage = coverage_mask(survey)
@@ -282,7 +316,7 @@ def paint_scene(
             p.drawImage(0, 0, hatch)
 
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    for i in _ring_order(spec, values, len(survey.points)):
+    for i in _ring_order(spec, values, len(survey.points) if rings else 0):
         pt = survey.points[i]
         sx, sy = vp.to_screen(pt.x, pt.y)
         known = i < len(values)  # not yet while a big heatmap is being calculated
@@ -300,8 +334,10 @@ def paint_scene(
         p.setPen(QPen(style.ink, 1.5 * ms, pen_style))
         p.setBrush(fill)
         p.drawEllipse(QPointF(sx, sy), 5 * ms, 5 * ms)
-    if numbers:
+    if numbers and rings:
         _paint_numbers(p, vp, survey, style, ms)
+    if over is not None:
+        over(p, vp, style, size, ms)
     for n, (mx, my) in enumerate(scale_marks or []):
         sx, sy = vp.to_screen(mx, my)
         p.setPen(QPen(style.accent, 2))
@@ -517,6 +553,12 @@ class SurveyView(QWidget):
         self.scale_marks: list[tuple[float, float]] = []
         self.mode = "measure"
         self.show_numbers = False  # draw each point's number (the findings refer to them)
+        self.comparison: Comparison | None = None  # the difference maps (survey_compare)
+        self.diff_kind: str | None = None  # showing that difference layer instead of the heat
+        self.ap_marks: list[ApPosition] = []  # estimated and hand-placed AP positions
+        self.show_aps = True
+        self._diff_key: tuple | None = None
+        self._diff_cache: tuple | None = None  # (images, coverage) for _diff_key
         self._press: QPointF | None = None
         self._last: QPointF | None = None
         self._panning = False
@@ -551,7 +593,7 @@ class SurveyView(QWidget):
         self.mode = mode
         self.setCursor(
             Qt.CursorShape.CrossCursor
-            if mode in ("measure", "scale")
+            if mode in ("measure", "scale", "place_ap")
             else Qt.CursorShape.ArrowCursor
         )
 
@@ -578,6 +620,10 @@ class SurveyView(QWidget):
         s = self.survey
         ppm = s.scale.px_per_m
         self._set_working(False)
+        if self.diff_kind is not None:  # the difference map replaces the heat: nothing to compute
+            self.values, self.grid, self._heat = [], None, None
+            self.update()
+            return
         if not (ppm and s.points):
             self.values = [hm.point_value(self.spec, p) for p in s.points]
             self.grid, self._heat = None, None
@@ -598,11 +644,21 @@ class SurveyView(QWidget):
         self._poll_timer.start()
         self.update()
 
+    def grid_expected(self) -> bool:
+        """True if refresh() builds a heatmap grid for what is on show: it needs a scale and at
+        least one point, and the difference map has none. A layer with no data or a filter that
+        matches nothing still gets a grid (of cells that are not heard)."""
+        s = self.survey
+        return self.diff_kind is None and bool(s.scale.px_per_m) and bool(s.points)
+
     def refresh_now(self) -> None:
         """Like refresh() but always on this thread (for exports); may take a while."""
         self.cancel_compute()
         s, spec = self.survey, self.spec
         ppm = s.scale.px_per_m
+        if self.diff_kind is not None:
+            self.update()
+            return
         self.values = [hm.point_value(spec, p) for p in s.points]
         if ppm and s.points:
             self.grid = hm.compute_grid(
@@ -692,6 +748,10 @@ class SurveyView(QWidget):
 
     def value_text_at(self, x: float, y: float) -> str:
         """What the layer is at a plan position, in words (for the hover readout)."""
+        if self.diff_kind is not None:
+            if self.comparison is None:
+                return "the comparison is being calculated..."
+            return self.comparison.diffs[self.diff_kind].text_at(x, y)
         if self.working:
             return "calculating the heatmap..."
         if self.grid is None:
@@ -717,10 +777,86 @@ class SurveyView(QWidget):
         return QSize(720, 420)
 
     # --------------------------------------------------------------------- paint
+    def set_diff(self, kind: str | None, refresh: bool = True) -> None:
+        """Show a difference layer (survey_compare.DIFF_KINDS) instead of the heat, or None.
+        Measuring is off while a difference shows (a click would change one of the walks)."""
+        self.diff_kind = kind
+        if kind is None and self.mode == "diff":
+            self.set_mode("measure")
+        elif kind is not None and self.mode in ("measure", "diff"):
+            self.set_mode("diff")
+        if refresh:
+            self.refresh()
+        else:
+            self.update()
+
+    def set_comparison(self, comparison: Comparison | None) -> None:
+        self.comparison = comparison
+        self._diff_key = None
+        self.update()
+
+    def set_ap_marks(self, marks: list[ApPosition]) -> None:
+        self.ap_marks = list(marks)
+        self.update()
+
+    def _marks(self) -> list[ApPosition]:
+        return self.ap_marks if self.show_aps else []
+
+    def _diff_layers(self, dark: bool) -> tuple[tuple, QImage | None] | None:
+        """The difference images and radius mask of the comparison and layer on show."""
+        cmp, kind = self.comparison, self.diff_kind
+        if cmp is None or kind is None:
+            return None
+        key = (id(cmp), kind, dark)
+        if key != self._diff_key:
+            self._diff_cache = (
+                _scv().diff_images(cmp.diffs[kind], dark),
+                coverage_mask(cmp.coverage_survey()),
+            )
+            self._diff_key = key
+        assert self._diff_cache is not None
+        return self._diff_cache
+
+    def overlays(self, dark: bool) -> tuple[Overlay | None, Overlay | None, bool]:
+        """(under, over, rings): what is painted for the layer on show besides the plan."""
+        marks = self._marks()
+        if self.diff_kind is None:
+            return None, (_scv().ap_over(marks) if marks else None), True
+        cmp = self.comparison
+        layers = self._diff_layers(dark)
+        under = None
+        if cmp is not None and layers is not None:
+            under = _scv().diff_under(cmp, self.diff_kind, layers[0], layers[1])
+
+        def over(p: QPainter, vp: Viewport, style: SceneStyle, size: QSize, ms: float) -> None:
+            if cmp is not None:
+                _scv().paint_walk_points(p, vp, cmp, style, ms)
+            if marks:
+                _scv().paint_ap_marks(p, vp, style, marks, ms, size)
+
+        return under, over, False
+
+    def paint_legend_now(
+        self, p: QPainter, rect: QRectF, style: SceneStyle, ap_key: bool = False
+    ) -> None:
+        """The legend of what is on show (the map, or the difference). `ap_key` adds the line
+        about AP diamonds (an exported picture has no side panel to say it)."""
+        if self.diff_kind is not None and self.comparison is not None:
+            _scv().paint_diff_legend(p, rect, self.comparison, self.diff_kind, style)
+        elif self.diff_kind is not None:
+            p.setPen(style.ink)
+            p.drawText(QPointF(rect.left() + 8, rect.top() + 6 + p.fontMetrics().ascent()),
+                       "The comparison is being calculated...")  # fmt: skip
+        else:
+            paint_legend(p, rect, self.spec, self.survey, style)
+        if ap_key and self._marks():
+            _scv().paint_ap_key(p, rect, style)
+
     def paintEvent(self, _event: object) -> None:
         p = QPainter(self)
         style = self.style_now()
         p.fillRect(self.rect(), style.surface)
+        under, over, rings = self.overlays(style.dark_paper)
         paint_scene(
             p,
             self.vp,
@@ -736,7 +872,10 @@ class SurveyView(QWidget):
             self.pending,
             self.scale_marks,
             self._coverage() if self.grid is not None else None,
-            self.show_numbers,
+            self.show_numbers and rings,
+            under=under,
+            over=over,
+            rings=rings,
         )
         if self.working:
             self._paint_working(p, style)
@@ -852,10 +991,12 @@ class SurveyView(QWidget):
         s = self.survey
         if self.working:  # callers should wait (the Survey tab does); else finish it here
             self.refresh_now()
+        if self.diff_kind is not None and self.comparison is None:
+            raise ValueError("the comparison is not ready")
         longest = max(s.plan.width, s.plan.height)
         f = min(1.0, 2400 / longest)
         w, h = max(round(s.plan.width * f), 1), max(round(s.plan.height * f), 1)
-        legend_h = 96
+        legend_h = LEGEND_HEIGHT + 6 + EXPORT_KEY_HEIGHT
         img = QImage(max(w, 760), h + legend_h, QImage.Format.Format_ARGB32_Premultiplied)
         style = SceneStyle(False, QColor("#ffffff"), QColor("#666666"), QColor("#0f6cbd"))
         img.fill(style.paper)
@@ -864,12 +1005,14 @@ class SurveyView(QWidget):
             heat = heat_images(grid, self.spec, False) if grid is not None else None
         vp = Viewport()
         vp.zoom, vp.ox, vp.oy = f, 0.0, 0.0
+        under, over, rings = self.overlays(False)
         p = QPainter(img)
         paint_scene(
             p, vp, s, self.plan_image, heat, grid, self.spec, self.values, style, QSize(w, h),
             coverage=self._coverage() if grid is not None else None,
+            under=under, over=over, rings=rings,
         )  # fmt: skip
-        paint_legend(p, QRectF(0, h, img.width(), legend_h), self.spec, s, style)
+        self.paint_legend_now(p, QRectF(0, h, img.width(), legend_h), style, ap_key=True)
         p.end()
         return img
 
@@ -880,7 +1023,7 @@ class LegendWidget(QWidget):
     def __init__(self, view: SurveyView, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.view = view
-        self.setFixedHeight(90)
+        self.setFixedHeight(LEGEND_HEIGHT)
         self.setAccessibleName("Heatmap legend")
 
     def paintEvent(self, _event: object) -> None:
@@ -889,5 +1032,5 @@ class LegendWidget(QWidget):
         p.fillRect(self.rect(), style.surface)
         text = self.palette().color(QPalette.ColorRole.Text)
         style.ink = text  # text colour; the hatch keeps paper_ink
-        paint_legend(p, QRectF(self.rect()), self.view.spec, self.view.survey, style)
+        self.view.paint_legend_now(p, QRectF(self.rect()), style)
         p.end()

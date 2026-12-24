@@ -107,7 +107,7 @@ class FileRoundTripTests(unittest.TestCase):
 
     def test_file_is_plain_json_with_a_version(self):
         doc = json.loads(survey_file.dumps(sample_survey()))
-        self.assertEqual((doc["format"], doc["schema"]), ("wfsurvey", 2))
+        self.assertEqual((doc["format"], doc["schema"]), ("wfsurvey", survey_file.SCHEMA))
 
     def test_saving_twice_gives_identical_bytes(self):
         s = sample_survey()
@@ -154,7 +154,7 @@ class HostileFileTests(unittest.TestCase):
 
     def test_a_newer_schema_is_named_as_such(self):
         with self.assertRaises(survey_file.SurveyFileError) as cm:
-            survey_file.loads(json.dumps(doc_of(schema=3)))
+            survey_file.loads(json.dumps(doc_of(schema=survey_file.SCHEMA + 1)))
         self.assertIn("newer", str(cm.exception))
 
     def test_bad_fields(self):

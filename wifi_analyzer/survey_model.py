@@ -4,7 +4,7 @@ A survey is a floor plan (an embedded PNG, or a blank grid), a scale, and the po
 measured. Point positions are stored in floor-plan pixels, so changing the scale later moves
 nothing. Every default value here is this project's own choice, not a standard.
 
-Later layers (requirement profiles, reports, AP positions, predictive planning, controller
+Later layers (requirement profiles, reports, predictive planning, controller
 data) should extend this model and heatmap.py rather than the Qt code.
 """
 
@@ -48,6 +48,7 @@ MIN_DBM, MAX_DBM = MIN_LEVEL_DBM, MAX_LEVEL_DBM  # one range for every dBm thres
 MIN_COCHANNEL, MAX_COCHANNEL = 1, 20
 MAX_AP_NAMES = 5000
 MAX_AP_NAME_CHARS = 64
+MAX_AP_POSITIONS = 5000
 
 
 @dataclass(frozen=True)
@@ -159,6 +160,9 @@ class Survey:
     )
     requirement: Requirement = DEFAULT_REQUIREMENT
     ap_names: dict[str, str] = field(default_factory=dict)  # BSSID -> AP name (see heatmap)
+    # BSSID -> (x, y) in plan pixels: where the user put that radio by hand (0.5.0). Keyed by a
+    # BSSID of the radio, not by its channel, so it still applies after a channel change.
+    ap_positions: dict[str, tuple[float, float]] = field(default_factory=dict)
 
     def add_point(self, point: Point) -> None:
         self.points.append(point)
@@ -207,6 +211,18 @@ class Survey:
         if names != self.ap_names:
             self.ap_names = dict(names)
             self.dirty = True
+
+    def set_ap_position(self, bssid: str, x: float, y: float) -> None:
+        if self.ap_positions.get(bssid) != (x, y):
+            self.ap_positions[bssid] = (x, y)
+            self.dirty = True
+
+    def clear_ap_position(self, bssid: str) -> bool:
+        """Forget a hand-placed position. True if there was one."""
+        if self.ap_positions.pop(bssid, None) is None:
+            return False
+        self.dirty = True
+        return True
 
     @property
     def can_undo(self) -> bool:

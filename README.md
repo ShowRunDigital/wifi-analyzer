@@ -1,10 +1,10 @@
 # wifi-analyzer
 
 A Windows 11 Wi-Fi analyzer, built to help improve Cisco wireless performance.
-This is **step 3** (0.4.0): a read-only scanner and connection monitor, a floor-plan walk
-survey with heatmaps, and (new) requirement results, findings, an AP inventory and a PDF
-report of the survey. Later steps (Cisco 9800 data, monitor-mode capture, AP placement and
-predictive planning) are not built.
+This is **step 3** (0.5.0): a read-only scanner and connection monitor, a floor-plan walk
+survey with heatmaps, requirement results, findings, an AP inventory and a PDF report, and
+(new) a comparison of two walks of one plan and estimated AP positions. Later steps (Cisco
+9800 data, monitor-mode capture and predictive planning) are not built.
 
 It only reads and scans. It never connects, disconnects or changes Wi-Fi profiles.
 
@@ -36,6 +36,13 @@ It only reads and scans. It never connects, disconnects or changes Wi-Fi profile
   measured area that meets it, a list of findings with the point numbers to look for on the
   plan, the AP inventory, and a **PDF report** (A4). See "Requirements, findings and the
   report" below.
+- **Compare two walks** (side panel of the Survey tab): after changing AP settings, walk the
+  plan again, open the new survey and press **Compare with...** to load the earlier one, then
+  choose a **Difference** layer (strongest signal, or second-strongest AP). See "Comparing two
+  walks and AP positions" below.
+- **AP positions**: each AP is marked on the map where it was probably heard strongest, always
+  labelled as an *estimate* (a dashed outline and "low" where the confidence is low), and you
+  can place or correct one by clicking the plan; those positions are saved in the survey file.
 - **Look**: a Qt window that follows the Windows light or dark setting. Signal is
   shown as a bar and a colour as well as the number.
 - **CSV export** of the scan list and of the connection history. Cells that
@@ -83,8 +90,9 @@ WiFiAnalyzer.exe --self-test  no window shown: check parsing, export, heatmaps, 
                               temporary folder and read back) and that the main window builds
                               with its icon, on synthetic data; exit 0 or 1
 WiFiAnalyzer.exe --self-test --report result.txt   also write the result to a file
-WiFiAnalyzer.exe --screenshots DIR   render each tab and the survey Results page (light and
-                                     dark) to PNG in DIR, then exit (10 files and info.txt)
+WiFiAnalyzer.exe --screenshots DIR   render each tab, the survey Results page and the
+                                     survey comparison (light and dark) to PNG in DIR, then
+                                     exit (12 files and info.txt)
 WiFiAnalyzer.exe --help
 ```
 
@@ -135,11 +143,15 @@ Layout:
 | `graphs.py` | the two custom-painted graphs; colours read from the palette |
 | `survey_results.py` | the Results page of the Survey tab (Qt) |
 | `report.py` | the PDF report, drawn with QPdfWriter as plain text (Qt) |
+| `survey_compare.py` | alignment, difference classes and the before/after shares of two walks (no Qt) |
+| `survey_compare_runner.py` | runs the comparison on a worker thread (no Qt) |
+| `survey_compare_view.py` | paints the difference map, the AP diamonds and their legends (Qt) |
+| `survey_aps.py` | estimated and hand-placed AP positions (no Qt) |
 | `theme.py` | palette-driven colours (light and dark) and signal status colours |
 | `assets/app.ico` | the app icon, made by `tools/make_icon.py` |
 
-Only `ui.py`, `graphs.py`, `theme.py`, `survey_ui.py`, `survey_view.py`, `survey_results.py` and
-`report.py` import PySide6.
+Only `ui.py`, `graphs.py`, `theme.py`, `survey_ui.py`, `survey_view.py`, `survey_results.py`,
+`survey_compare_view.py` and `report.py` import PySide6.
 
 PyInstaller (6.22.3) is used only in CI (`.github/workflows/build.yml`), which
 builds with `--onefile --windowed`, excludes the Qt modules the app does not use,
@@ -234,8 +246,57 @@ Licences: PySide6 and Qt are used under the GPL-3.0, like this project. See
   `AP name n`) everywhere in the report (off by default). **Masking does not cover** any text
   inside the floor-plan picture, the times of the points or the size of the plan. The report is
   written from the result you see and only if that result matches the survey as it is now.
-- The survey file is schema 2; schema 1 files still open (their pass level becomes a Custom
-  requirement) and a file from a newer version is refused with a message.
+- The survey file is schema 3 (0.5.0 adds `ap_positions`); schema 1 and 2 files still open
+  (a schema 1 pass level becomes a Custom requirement) and a file from a newer version is
+  refused with a message.
+
+## Comparing two walks and AP positions
+
+All numbers and rules here are this project's own choices, not a standard.
+
+- **Same place only.** Two surveys are compared only if they have the identical floor-plan
+  picture (or are both blank grids), the same size in pixels and the same scale. Otherwise
+  the program refuses and says which of these differs; it does not rescale, shift or guess.
+  Both walks are mapped again with the **smaller of their two radii** (the "common radius").
+  The open survey is the **after** walk and the loaded file the **before** walk; **Swap**
+  reverses that. The loaded file is checked like any survey file, and the comparison is
+  recalculated whenever the open survey changes, so it never describes a survey it was not
+  made from.
+- **Difference layer**: after minus before, in dB, for the strongest signal and for the
+  second-strongest AP, only where **both** walks have a value within the common radius.
+  A place measured in one walk only is **not comparable** (grey vertical stripes); a place
+  neither measured is not painted. The scale is diverging (red worse, blue better, a grey
+  middle); worse places also carry horizontal lines, so colour is not the only cue.
+  **Within 3 dB either way is "unchanged"** (measurement noise); 3 to 10 dB is better or worse,
+  more than 10 dB is "much" better or worse.
+- **Never rosier than the points.** A map cell holding several measured points shows the worst
+  of them in each walk (as on the heatmap), and its difference is the **worse** of two
+  changes: weakest point against weakest point, and strongest against strongest. A cell is
+  therefore called better only if both its weakest and its strongest reading improved, and the
+  improvement shown is the smaller one.
+- **Shares**: for each requirement of the open survey, the share of the area measured in both
+  walks that meets it, before and after, with the change in percentage points. Shares are
+  rounded down and the change is never better than the rounded shares show. For the two dBm
+  requirements a change is called *Improved* or *Worse* only if it still holds with the two
+  walks judged 3 dB apart in the unfavourable direction; otherwise it reads *No supported
+  change*, even if the share moved. The co-channel change is shown but *not rated* (it counts
+  APs, so there is no dB margin), and if either walk has points whose channel is unknown the
+  row reads *Not fully judged*, never improved.
+- **AP positions are estimates.** For each radio (the inventory's unit), the program takes its
+  4 strongest readings (one per point) and places it at their centre, each weighted by its
+  power relative to the strongest. An AP heard much louder at one point than anywhere else is
+  placed at that point; one is never placed outside the walked points. Confidence is **low**
+  (drawn dashed, labelled "low", with the reasons listed in the Access points table and the
+  report) if it was heard at fewer than 3 points, never stronger than -75 dBm, from readings
+  spread more than 2 radii apart, or strongest on the edge of the walked area. It is never
+  called high. **Place on the plan** (choose the AP, press the button, click the plan) stores
+  a position you give in the survey file, keyed by a BSSID of that radio so it survives a
+  channel change; it is drawn solid and replaces the estimate. **Remove placement** brings the
+  estimate back.
+- The PDF report adds a comparison section (shares, both difference maps with their legends and
+  the area of each class) when a comparison is on screen and current, and a section of AP
+  positions. Neither holds a network name, BSSID, AP name or file name of the other survey
+  except the AP name column of the positions table, which the masking option covers.
 
 ## Security notes
 
@@ -249,7 +310,7 @@ closed.
 
 - Beacon-based data only: no client counts per AP beyond what the AP advertises,
   no packet capture. The survey maps what this adapter hears at the points you measure;
-  it does not place APs or predict coverage. Its report is limited to the laptop's adapter:
+  it estimates where APs are from signal strength alone and does not predict coverage. Its report is limited to the laptop's adapter:
   no noise floor, no signal-to-noise ratio, nothing from the client side.
 - Survey: stop-and-measure only (no continuous walk); floor plans are images, not PDF.
 - Survey AP counting is an **assumption**: for the second-best AP, AP count and co-channel
@@ -303,6 +364,10 @@ following as untested until someone runs it:
   Windows really returns cached entries older than a requested scan, and how often, has
   not been observed on hardware.
 - The survey on a real adapter, with a real floor plan, on Windows 11, has not been run.
+- **0.5.0 comparison and AP positions**: the difference scale, the 3 dB noise band, the
+  estimate weights and the confidence limits are project choices and have not been checked
+  against real repeat walks or against surveyed AP locations. The comparison and the new
+  PDF sections have been seen only on the offscreen platform.
 - **0.4.0 results and report**: the PDF has been written and viewed only on the offscreen
   platform (fonts there are not Windows fonts), never printed and never opened in a
   Windows PDF viewer. The requirement profile numbers are project choices, not checked
