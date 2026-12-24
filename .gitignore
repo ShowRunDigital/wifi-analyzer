@@ -23,3 +23,6 @@ dist/
 
 # Exported scans and connection history list real network names and addresses
 *.csv
+
+# Survey files hold real network names, addresses and floor plans
+*.wfsurvey

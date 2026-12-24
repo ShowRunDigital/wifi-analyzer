@@ -71,6 +71,8 @@ from . import __version__, chart, export, parse, theme
 from . import synthetic as syn
 from .graphs import ChannelGraph, SignalGraph
 from .monitor import MIN_SCAN_INTERVAL_S, ConnectionSample, History
+from .parse import ScanResult
+from .survey_ui import SurveyTab
 from .wlan_api import WlanError, open_location_settings
 
 SCAN_INTERVAL_S = 15.0
@@ -79,7 +81,8 @@ MAX_LOG_ROWS = 1000  # same as History's default event cap
 UNVERIFIED_RATE = "unit unverified, assumed kbps"
 APP_USER_MODEL_ID = "ShowRunDigital.WiFiAnalyzer"  # no spaces; groups the taskbar button
 ICON_PATH = Path(__file__).resolve().parent / "assets" / "app.ico"
-TAB_NAMES = ("networks", "channels", "connection")
+TAB_NAMES = ("networks", "channels", "connection", "survey")
+DEMO_MEASURE_S = 1.0  # how long a demo measurement takes, so the progress shows
 _NO_PARENT = QModelIndex()  # default argument for model methods
 GRID = 8  # spacing unit in px; every margin and gap is a multiple of it
 
@@ -544,6 +547,10 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._build_networks(), "Networks")
         self.tabs.addTab(self._build_channels(), "Channels")
         self.tabs.addTab(self._build_connection(), "Connection")
+        self.survey_tab = SurveyTab(
+            self._survey_scan, survey=syn.demo_survey() if self.demo else None
+        )
+        self.tabs.addTab(self.survey_tab, "Survey")
         body.addWidget(self.tabs, 1)
         outer.addLayout(body, 1)
         self.setCentralWidget(central)
@@ -680,6 +687,14 @@ class MainWindow(QMainWindow):
         self.log_stack.show_message("No roams, disconnects or reconnects yet.")
         col.addWidget(self.log_stack, 2)
         return tab
+
+    def _survey_scan(self, _request_epoch: float, x_m: float, y_m: float) -> ScanResult:
+        """One scan for the Survey tab, run on its own worker thread (never the UI thread)."""
+        at = getattr(self.source, "scan_at", None)  # the demo source knows where you stand
+        if at is not None:
+            time.sleep(DEMO_MEASURE_S)
+            return at(x_m, y_m)
+        return self.source.scan()
 
     def set_band(self, band: str) -> None:
         self.band_buttons[band].setChecked(True)
@@ -881,6 +896,9 @@ class MainWindow(QMainWindow):
         self._export("wifi-connection-history.csv", lambda p: export.history_to_csv(p, rows))
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        if not self.survey_tab.confirm_close():
+            event.ignore()
+            return
         self._stop.set()
         self._scan_now.set()
         self._timer.stop()

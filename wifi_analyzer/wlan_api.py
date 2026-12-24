@@ -324,6 +324,7 @@ class WlanSource:
             raise WlanError("too_soon", f"{ERROR_HELP['too_soon']} Try again in {remaining:.0f} s.")
         self._gate.mark()
         note = ""
+        fresh = True
         with WlanSession(self._get_dll()) as session:
             iface = _pick(session.interfaces())
             try:
@@ -331,6 +332,7 @@ class WlanSource:
             except WlanError as exc:
                 if exc.kind == "access_denied":
                     raise
+                fresh = False
                 note = (
                     f"Windows did not start a fresh scan (error {exc.code}); "
                     "showing the adapter's cached list."
@@ -339,7 +341,7 @@ class WlanSource:
                 self._sleep(self._scan_wait)
             data = session.bss_list(iface.guid)
         result = parse.parse_bss_list(data)
-        return parse.ScanResult(result.records, note, result.truncated)
+        return parse.ScanResult(result.records, note, result.truncated, fresh)
 
     def connection(self) -> ConnectionSample:
         now = time.time()

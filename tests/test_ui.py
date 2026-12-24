@@ -606,13 +606,13 @@ class ScreenshotTests(unittest.TestCase):
             files = sorted(p.name for p in Path(d).glob("*.png"))
             expected = sorted(
                 f"{tab}-{scheme}.png"
-                for tab in ("networks", "channels", "connection")
+                for tab in ("networks", "channels", "connection", "survey")
                 for scheme in ("light", "dark")
             )
             self.assertEqual(files, expected)
             for name in files:
                 self.assertGreater((Path(d) / name).stat().st_size, 5000, name)
-            for tab in ("networks", "channels", "connection"):
+            for tab in ("networks", "channels", "connection", "survey"):
                 self.assertNotEqual(
                     (Path(d) / f"{tab}-light.png").read_bytes(),
                     (Path(d) / f"{tab}-dark.png").read_bytes(),
@@ -623,7 +623,7 @@ class ScreenshotTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="wifi-shots-") as d:
             target = Path(d) / "sub" / "dir"
             self.assertEqual(ui.render_screenshots(target), 0)
-            self.assertEqual(len(list(target.glob("*.png"))), 6)
+            self.assertEqual(len(list(target.glob("*.png"))), 8)
 
 
 if __name__ == "__main__":

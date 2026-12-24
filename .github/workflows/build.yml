@@ -90,6 +90,7 @@ jobs:
           Write-Host ("WiFiAnalyzer.exe is {0:N1} MB ({1} bytes)" -f ($exe.Length / 1MB), $exe.Length)
 
       - name: Self-test the built exe
+        timeout-minutes: 3
         shell: pwsh
         run: |
           # A windowed exe returns at once in some shells, so start it and wait explicitly.
@@ -104,6 +105,7 @@ jobs:
       # Native platform, not offscreen: this shows how the window looks with the real
       # Windows style. info.txt in the folder records the Qt style and platform that were used.
       - name: Take native Windows screenshots
+        timeout-minutes: 3
         shell: pwsh
         run: |
           $exe = Join-Path $PWD 'dist\WiFiAnalyzer.exe'
@@ -111,7 +113,7 @@ jobs:
           $p = Start-Process -FilePath $exe -ArgumentList '--screenshots', $shots -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Screenshots exited with code $($p.ExitCode)" }
           $png = @(Get-ChildItem -LiteralPath $shots -Filter *.png)
-          if ($png.Count -ne 6) { throw "Expected 6 screenshots, found $($png.Count)" }
+          if ($png.Count -ne 8) { throw "Expected 8 screenshots, found $($png.Count)" }
           Get-Content -LiteralPath (Join-Path $shots 'info.txt')
           Copy-Item -LiteralPath $shots -Destination (Join-Path $PWD 'screenshots') -Recurse
 
