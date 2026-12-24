@@ -236,6 +236,41 @@ class ConcurrencyTests(TabCase):
         self.assertEqual(len(tab.survey.points), 1)  # only the second one was recorded
 
 
+class LateResultTests(TabCase):
+    def scripted(self, bssid):
+        base = syn.DemoSource().scan().records[0]
+        rec = replace(base, bssid=bssid, rssi_dbm=-48, host_timestamp=filetime(time.time() + 5))
+        return ScanResult([rec])
+
+    def test_a_late_result_of_a_timed_out_measurement_never_lands_on_the_next_one(self):
+        first, second = "02:00:00:00:00:a1", "02:00:00:00:00:b2"
+        tab = self.make(FakeScanner(self.scripted(first), self.scripted(second)))
+        self.scanner.release.clear()
+        tab.start_measurement(10.0, 10.0)
+        tab._pending["t0"] -= 1000
+        tab.poll()  # timed out and dropped; its worker is still blocked in the scan
+        self.scanner.release.set()
+        tab._thread.join(5)  # the old worker finishes: its result now sits in the queue
+        self.assertFalse(tab._results.empty())
+        self.assertTrue(tab.start_measurement(300.0, 200.0))  # no poll in between
+        tab._thread.join(5)
+        tab.poll()  # the queue holds the old result first, then the new one
+        self.assertFalse(tab.is_measuring())
+        (point,) = tab.survey.points
+        self.assertEqual((point.x, point.y), (300.0, 200.0))
+        self.assertEqual([r.bssid for r in point.readings], [second])
+
+    def test_ctrl_z_does_nothing_while_a_measurement_is_running(self):
+        tab = self.make()
+        tab.survey.add_point(sm.Point(5.0, 5.0, 1.0, ()))
+        self.scanner.release.clear()
+        tab.start_measurement(10.0, 10.0)
+        self.assertFalse(tab.undo())
+        self.assertEqual(len(tab.survey.points), 1)
+        self.scanner.release.set()
+        wait_idle(tab)
+
+
 class PointTests(TabCase):
     def add(self, tab, n):
         for i in range(n):

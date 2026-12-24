@@ -52,8 +52,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--self-test",
         action="store_true",
         help=(
-            "check parsing, export, monitoring, heatmaps, the survey file and that the main "
-            "window builds (it is not shown), on synthetic data; exit 0 or 1"
+            "check parsing, export, monitoring, heatmaps, the survey file, the requirement "
+            "results, a PDF report (a small one is written to a temporary folder and read "
+            "back) and that the main window builds (it is not shown), on synthetic data; "
+            "exit 0 or 1"
         ),
     )
     p.add_argument(

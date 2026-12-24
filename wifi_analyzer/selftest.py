@@ -6,11 +6,12 @@ nor Windows."""
 from __future__ import annotations
 
 import csv
+import json
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
-from . import export, monitor, parse, survey_file
+from . import analysis, apnames, export, monitor, parse, survey_file
 from . import heatmap as hm
 from . import survey_model as sm
 from . import synthetic as syn
@@ -129,6 +130,7 @@ def _check_survey_file() -> None:
         path = Path(d) / "demo.wfsurvey"
         survey_file.save_survey(path, survey)
         assert survey_file.load_survey(path) == survey
+        assert json.loads(path.read_text(encoding="utf-8"))["schema"] == survey_file.SCHEMA
         path.write_text("{", encoding="utf-8")
         try:
             survey_file.load_survey(path)
@@ -136,6 +138,64 @@ def _check_survey_file() -> None:
             pass
         else:
             raise AssertionError("a corrupt survey file was accepted")
+
+
+def _check_requirements() -> None:
+    """The task's examples: a weak point, a lone AP, a crowded channel, a 2.4 GHz channel 3."""
+    req = sm.PRESETS[sm.PROFILE_VOICE]
+
+    def survey_of(*readings: sm.Reading) -> sm.Survey:
+        s = sm.Survey(sm.Plan(800, 400, None), sm.Scale(40.0, "m"), radius_m=8.0, requirement=req)
+        s.points.append(sm.Point(200.0, 200.0, 1.0, readings))
+        return s
+
+    def rd(n: int, rssi: int, channel: int = 36, band: str = "5 GHz") -> sm.Reading:
+        return sm.Reading(f"02:00:00:00:{n:02x}:01", "Corp", rssi, channel, band)
+
+    weak = analysis.analyse(survey_of(rd(1, -80)))
+    assert weak.checks[0].passed is False and weak.findings[0].points == (1,), weak.checks
+    lone = analysis.analyse(survey_of(rd(1, -50)))
+    assert lone.checks[0].passed and not lone.checks[1].passed, lone.checks
+    crowd = analysis.analyse(survey_of(rd(1, -50), rd(2, -55), rd(3, -60)))
+    assert not crowd.checks[2].passed, crowd.checks
+    odd = analysis.analyse(survey_of(rd(1, -50, 3, "2.4 GHz")))
+    assert any(f.kind == analysis.FINDING_BAND24 for f in odd.findings), odd.findings
+    names = apnames.parse_names("bssid,name\n02-00-00-00-00-01,Lobby\n")
+    assert names == {"02:00:00:00:00:01": "Lobby"}, names
+    try:
+        apnames.parse_names("not a bssid,x\n")
+    except apnames.NamesFileError:
+        pass
+    else:
+        raise AssertionError("a bad names file was accepted")
+
+
+def _check_report() -> str:
+    """Write a small PDF from the demo survey with a hostile network name and read it back."""
+    import re
+
+    from . import report, ui
+
+    ui.get_app()
+    base = syn.demo_survey()
+    hostile = "<b>x</b>"
+    points = list(base.points)
+    extra = (sm.Reading("02:99:00:00:00:01", hostile, -60, 3, "2.4 GHz"),)
+    points[0] = sm.Point(points[0].x, points[0].y, points[0].time, points[0].readings + extra)
+    survey = sm.Survey(base.plan, base.scale, points, radius_m=base.radius_m)
+    result = analysis.analyse(survey)
+    assert result.passed is False and result.findings and len(result.inventory) >= 5
+    drawn: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="wifi-selftest-") as d:
+        path = Path(d) / "report.pdf"
+        pages = report.write_pdf(path, result, report.ReportOptions(now=1.8e9), capture=drawn)
+        data = path.read_bytes()
+        assert [p.name for p in Path(d).iterdir()] == ["report.pdf"]
+    assert data.startswith(b"%PDF-"), data[:8]
+    found = len(re.findall(rb"/Type\s*/Page(?![s\w])", data))
+    assert found == pages >= 4, (found, pages)
+    assert hostile in drawn, "the network name was not drawn as plain text"
+    return f"{pages} pages, {len(data) // 1024} KB"
 
 
 def _check_window() -> str:
@@ -165,6 +225,8 @@ CHECKS: list[tuple[str, Callable[[], str | None]]] = [
     ("demo data", _check_demo),
     ("heatmap interpolation, radius and not-heard values", _check_heatmap),
     ("survey file save, open and refusal of corrupt files", _check_survey_file),
+    ("requirements, findings and names file", _check_requirements),
+    ("PDF report written and read back", _check_report),
     ("main window and icon", _check_window),
 ]
 

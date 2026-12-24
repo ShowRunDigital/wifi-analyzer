@@ -29,14 +29,16 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSpinBox,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from . import export, survey_file, survey_measure
+from . import apnames, export, survey_file, survey_measure, theme
 from . import heatmap as hm
 from . import survey_model as sm
 from .parse import ScanResult
+from .survey_results import ResultsPanel
 from .survey_view import LegendWidget, SurveyView
 from .wlan_api import WlanError, open_location_settings
 
@@ -151,6 +153,24 @@ class Prompts:
         )
         return path or None
 
+    def save_pdf(self, parent: QWidget, suggested: str) -> str | None:
+        path, _ = QFileDialog.getSaveFileName(
+            parent, "Save report", suggested, "PDF report (*.pdf)"
+        )
+        return path or None
+
+    def save_inventory_csv(self, parent: QWidget, suggested: str) -> str | None:
+        path, _ = QFileDialog.getSaveFileName(
+            parent, "Export AP inventory", suggested, "CSV file (*.csv)"
+        )
+        return path or None
+
+    def open_names(self, parent: QWidget) -> str | None:
+        path, _ = QFileDialog.getOpenFileName(
+            parent, "AP names (BSSID,name)", "", "CSV file (*.csv);;All files (*)"
+        )
+        return path or None
+
     def distance(self, parent: QWidget) -> tuple[float, str] | None:
         dialog = QDialog(parent)
         dialog.setWindowTitle("Set scale")
@@ -220,10 +240,8 @@ class Prompts:
 
 
 def _label(text: str, muted: bool = False) -> QLabel:
-    lab = QLabel(text)
+    lab = theme.MutedLabel(text) if muted else QLabel(text)
     lab.setTextFormat(Qt.TextFormat.PlainText)
-    if muted:
-        lab.setEnabled(False)  # the palette's disabled text colour reads as secondary text
     return lab
 
 
@@ -256,7 +274,13 @@ class SurveyTab(QWidget):
 
     # ------------------------------------------------------------------ layout
     def _build(self) -> None:
-        col = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.stack = QStackedWidget()
+        outer.addWidget(self.stack)
+        self.map_page = QWidget()
+        self.stack.addWidget(self.map_page)
+        col = QVBoxLayout(self.map_page)
         col.setContentsMargins(0, 2 * GRID, 0, GRID)
         col.setSpacing(GRID)
 
@@ -316,6 +340,10 @@ class SurveyTab(QWidget):
         row.addStretch(1)
         self.btn_png = self._button(row, "Export PNG...", self.on_export_png)
         self.btn_csv = self._button(row, "Export CSV...", self.on_export_csv)
+        self.btn_results = self._button(row, "Results...", self.show_results)
+        self.btn_results.setToolTip(
+            "Check the survey against a requirement, list findings and save a PDF report"
+        )
         col.addLayout(row)
         self.ap_hint = _label(AP_ASSUMPTION, muted=True)
         self.ap_hint.setWordWrap(True)
@@ -351,6 +379,9 @@ class SurveyTab(QWidget):
         self.readout = _label("", muted=True)
         col.addWidget(self.readout)
 
+        self.results = ResultsPanel(self)
+        self.stack.addWidget(self.results)
+
         QShortcut(QKeySequence.StandardKey.Undo, self, activated=self.undo)
         QShortcut(QKeySequence(Qt.Key.Key_Delete), self, activated=self.delete_selected)
 
@@ -364,6 +395,7 @@ class SurveyTab(QWidget):
     def _load_into_ui(self) -> None:
         """Show self.survey: used at start and after a new plan or an opened file."""
         s = self.survey
+        hm.set_ap_names(s.ap_names)  # this survey's AP names, and nobody else's
         for box in (self.level_spin, self.radius_spin):
             box.blockSignals(True)
         self.level_spin.setValue(s.level_dbm)
@@ -375,6 +407,9 @@ class SurveyTab(QWidget):
         self._apply_spec()
         self._update_buttons()
         self._show_default_hint()
+        self.results.load_survey()
+        if self.results_visible():
+            self.results.on_shown()
 
     def _unit_factor(self) -> float:
         return sm.M_PER_FT if self.survey.scale.unit == sm.UNIT_FT else 1.0
@@ -436,6 +471,7 @@ class SurveyTab(QWidget):
 
     def _on_radius_changed(self, value: float) -> None:
         self.survey.set_radius(round(value * self._unit_factor(), 4))
+        self.results.survey_changed()
         self._apply_spec()
         self._show_default_hint()
 
@@ -450,11 +486,14 @@ class SurveyTab(QWidget):
         for b in (self.btn_plan, self.btn_blank, self.btn_open, self.btn_scale):
             b.setEnabled(not busy)
         self.btn_png.setEnabled(not self._exporting)
+        self.btn_results.setEnabled(not busy)
         for w in (self.layer_box, self.key_box, self.level_spin, self.radius_spin):
             w.setEnabled(not self._exporting)
 
     def say(self, text: str, location_button: bool = False) -> None:
         self.message.setText(text)
+        if self.results_visible():
+            self.results.status.setText(text)
         self.btn_location.setVisible(location_button)
 
     def _show_default_hint(self) -> None:
@@ -605,6 +644,7 @@ class SurveyTab(QWidget):
             self.say(item[2])
 
     def _after_points_changed(self) -> None:
+        self.results.survey_changed()
         self._rebuild_choices()
         self.view.selected = None
         self._apply_spec()
@@ -672,6 +712,7 @@ class SurveyTab(QWidget):
             self.prompts.error(self, "Set scale", f"The scale was not changed: {exc}.")
             return False
         self.survey.set_scale(scale)
+        self.results.survey_changed()
         self._set_radius_spin_quiet()
         self._apply_spec()
         self._update_buttons()
@@ -776,6 +817,60 @@ class SurveyTab(QWidget):
         self.say(f"Saved {target.name}")
         return True
 
+    # ------------------------------------------------------------------ results page
+    def results_visible(self) -> bool:
+        return self.stack.currentWidget() is self.results
+
+    def show_results(self) -> None:
+        if self._busy():
+            return
+        self.stack.setCurrentWidget(self.results)
+        self.results.on_shown()
+
+    def show_map(self) -> None:
+        self.stack.setCurrentWidget(self.map_page)
+
+    def sync_level(self, level_dbm: int) -> None:
+        """The requirement's primary level became the map's pass level."""
+        self.level_spin.setValue(level_dbm)
+
+    def on_import_names(self) -> None:
+        if self._busy():
+            return
+        path = self.prompts.open_names(self)
+        if path:
+            self.import_ap_names(path)
+
+    def import_ap_names(self, path: Path | str) -> bool:
+        """Replace this survey's AP names by those in a BSSID,name CSV file. All or nothing."""
+        if self._busy():
+            self.say("Wait for the measurement or the picture before importing names.")
+            return False
+        try:
+            names = apnames.load_names(path)
+        except apnames.NamesFileError as exc:
+            self.prompts.error(self, "AP names", f"This file was not imported: {exc}")
+            return False
+        if not names:
+            self.prompts.error(
+                self,
+                "AP names",
+                "Nothing was imported: the file has no names. The names this survey already "
+                "has were kept.",
+            )
+            return False
+        self.survey.set_ap_names(names)
+        hm.set_ap_names(names)
+        heard = {r.bssid for p in self.survey.points for r in p.readings}
+        matched = sum(1 for b in names if b in heard)
+        self.results.survey_changed()
+        self._rebuild_choices()
+        self._apply_spec()
+        self.say(
+            f"Imported {len(names)} names; {matched} match access points heard in this survey."
+        )
+        return True
+
     # ----------------------------------------------------------------- exports
     def on_export_png(self) -> None:
         path = self.prompts.save_png(self, "heatmap.png")
@@ -859,6 +954,7 @@ class SurveyTab(QWidget):
         return True
 
     def shutdown(self) -> None:
+        self.results.shutdown()
         self.view.cancel_compute()
         self._stop.set()
         self._timer.stop()

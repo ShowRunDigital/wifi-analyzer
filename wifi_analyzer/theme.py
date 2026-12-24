@@ -10,8 +10,9 @@ from __future__ import annotations
 import html
 from dataclasses import dataclass
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QColor, QPalette
+from PySide6.QtWidgets import QLabel
 
 _SERIES_LIGHT = (
     "#257de0",
@@ -71,6 +72,59 @@ def mix(a: QColor, b: QColor, t: float) -> QColor:
         round(a.green() * t + b.green() * (1 - t)),
         round(a.blue() * t + b.blue() * (1 - t)),
     )
+
+
+def _linear(channel: int) -> float:
+    c = channel / 255.0
+    return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def luminance(c: QColor) -> float:
+    return 0.2126 * _linear(c.red()) + 0.7152 * _linear(c.green()) + 0.0722 * _linear(c.blue())
+
+
+def contrast_ratio(a: QColor, b: QColor) -> float:
+    """WCAG contrast ratio of two colours (1 to 21)."""
+    hi, lo = sorted((luminance(a), luminance(b)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+MIN_TEXT_CONTRAST = 4.5
+
+
+def muted_color(palette: QPalette) -> QColor:
+    """Secondary text: the text colour faded toward the window colour, but never so far that
+    it drops under 4.5:1 against the window (so it reads in light and in dark)."""
+    window = palette.color(QPalette.ColorRole.Window)
+    text = palette.color(QPalette.ColorRole.Text)
+    for step in range(62, 101, 2):
+        c = mix(text, window, step / 100)
+        if contrast_ratio(c, window) >= MIN_TEXT_CONTRAST:
+            return c
+    return text
+
+
+class MutedLabel(QLabel):
+    """Plain-text secondary label. Unlike a disabled label (whose colour can be 1.6:1) its
+    colour is derived from the palette with a contrast floor, and is redone when the
+    palette changes (light and dark)."""
+
+    def __init__(self, text: str = "", parent=None) -> None:
+        super().__init__(text, parent)
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self._apply()
+
+    def _apply(self) -> None:
+        want = muted_color(self.palette())
+        if self.palette().color(QPalette.ColorRole.WindowText) != want:
+            pal = self.palette()
+            pal.setColor(QPalette.ColorRole.WindowText, want)
+            self.setPalette(pal)
+
+    def changeEvent(self, event: QEvent) -> None:
+        if event.type() in (QEvent.Type.PaletteChange, QEvent.Type.ApplicationPaletteChange):
+            self._apply()
+        super().changeEvent(event)
 
 
 def is_dark(palette: QPalette) -> bool:

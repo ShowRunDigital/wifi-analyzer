@@ -66,7 +66,15 @@ class NoQtTests(unittest.TestCase):
 
     def test_only_the_ui_modules_import_qt(self):
         files = sorted(PKG.glob("*.py"))
-        allowed = {"ui.py", "graphs.py", "theme.py", "survey_ui.py", "survey_view.py"}
+        allowed = {
+            "ui.py",
+            "graphs.py",
+            "theme.py",
+            "survey_ui.py",
+            "survey_view.py",
+            "survey_results.py",
+            "report.py",
+        }
         self.assertTrue(allowed <= {f.name for f in files})
         self.assertGreater(len(files), 8)
         offenders = [

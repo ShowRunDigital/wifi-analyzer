@@ -228,7 +228,15 @@ def paint_scene(
     pending: tuple[float, float] | None = None,
     scale_marks: list[tuple[float, float]] | None = None,
     coverage: QImage | None = None,
+    numbers: bool = False,
+    mark_scale: float = 1.0,
+    scale_bar: bool = True,
 ) -> None:
+    """Paint the plan, the heat and the rings. With `numbers` each ring carries its point
+    number (1 is the first point measured), the number a report's findings refer to.
+    `mark_scale` enlarges rings, numbers and the scale bar for a picture that will be shown
+    smaller than it is drawn."""
+    ms = mark_scale
     plan = QRectF(0, 0, survey.plan.width, survey.plan.height)
     p.save()
     p.translate(vp.ox, vp.oy)
@@ -285,12 +293,15 @@ def paint_scene(
             else band_shown(hm.band_index(spec, values[i]), style.dark_paper)
         )
         if i == selected:
-            p.setPen(QPen(style.accent, 3))
+            p.setPen(QPen(style.accent, 3 * ms))
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawEllipse(QPointF(sx, sy), 9, 9)
-        p.setPen(QPen(style.ink, 1.5, Qt.PenStyle.DashLine if hollow else Qt.PenStyle.SolidLine))
+            p.drawEllipse(QPointF(sx, sy), 9 * ms, 9 * ms)
+        pen_style = Qt.PenStyle.DashLine if hollow else Qt.PenStyle.SolidLine
+        p.setPen(QPen(style.ink, 1.5 * ms, pen_style))
         p.setBrush(fill)
-        p.drawEllipse(QPointF(sx, sy), 5, 5)
+        p.drawEllipse(QPointF(sx, sy), 5 * ms, 5 * ms)
+    if numbers:
+        _paint_numbers(p, vp, survey, style, ms)
     for n, (mx, my) in enumerate(scale_marks or []):
         sx, sy = vp.to_screen(mx, my)
         p.setPen(QPen(style.accent, 2))
@@ -307,33 +318,69 @@ def paint_scene(
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawEllipse(QPointF(sx, sy), 11, 11)
         p.drawEllipse(QPointF(sx, sy), 5, 5)
-    _paint_scale_bar(p, vp, survey, style, size)
+    if scale_bar:
+        _paint_scale_bar(p, vp, survey, style, size, ms)
+
+
+def _paint_numbers(
+    p: QPainter, vp: Viewport, survey: sm.Survey, style: SceneStyle, ms: float
+) -> None:
+    """Each point's number beside its ring, with a paper-coloured halo so it reads on any
+    colour. Drawn as plain text."""
+    p.save()
+    font = p.font()
+    font.setPixelSize(max(round(11 * ms), 6))
+    font.setBold(True)
+    p.setFont(font)
+    halo = 1.2 * ms
+    for n, pt in enumerate(survey.points, start=1):
+        sx, sy = vp.to_screen(pt.x, pt.y)
+        at = QPointF(sx + 7 * ms, sy - 6 * ms)
+        p.setPen(style.paper)
+        for dx, dy in ((-halo, 0), (halo, 0), (0, -halo), (0, halo)):
+            p.drawText(at + QPointF(dx, dy), str(n))
+        p.setPen(style.ink)
+        p.drawText(at, str(n))
+    p.restore()
 
 
 def _paint_scale_bar(
-    p: QPainter, vp: Viewport, survey: sm.Survey, style: SceneStyle, size: QSize
+    p: QPainter,
+    vp: Viewport,
+    survey: sm.Survey,
+    style: SceneStyle,
+    size: QSize,
+    ms: float = 1.0,
 ) -> None:
     ppm = survey.scale.px_per_m
     if not ppm:
         return
+    p.save()
+    if ms != 1.0:
+        font = p.font()
+        font.setPixelSize(max(round(12 * ms), 6))
+        p.setFont(font)
     unit_px = ppm * vp.zoom * (sm.M_PER_FT if survey.scale.unit == sm.UNIT_FT else 1.0)
-    length = nice_length(140 / unit_px)  # in the user's unit
+    length = nice_length(140 * ms / unit_px)  # in the user's unit
     px = length * unit_px
     label = f"{length:g} {survey.scale.unit}"
     fm = QFontMetrics(p.font())
-    w = int(max(px, fm.horizontalAdvance(label)) + 16)
-    box = QRectF(8, size.height() - 12 - fm.height() - 16, w, fm.height() + 16)
+    pad = 8 * ms
+    w = int(max(px, fm.horizontalAdvance(label)) + 2 * pad)
+    box = QRectF(pad, size.height() - 12 * ms - fm.height() - 2 * pad, w, fm.height() + 2 * pad)
     bg = QColor(style.paper)
     bg.setAlpha(210)
     p.setPen(Qt.PenStyle.NoPen)
     p.setBrush(bg)
-    p.drawRoundedRect(box, 3, 3)
-    p.setPen(QPen(style.ink, 2))
-    y = box.bottom() - 7
-    p.drawLine(QPointF(box.left() + 8, y), QPointF(box.left() + 8 + px, y))
-    p.drawLine(QPointF(box.left() + 8, y - 4), QPointF(box.left() + 8, y + 4))
-    p.drawLine(QPointF(box.left() + 8 + px, y - 4), QPointF(box.left() + 8 + px, y + 4))
-    p.drawText(QPointF(box.left() + 8, y - 8), label)
+    p.drawRoundedRect(box, 3 * ms, 3 * ms)
+    p.setPen(QPen(style.ink, 2 * ms))
+    y = box.bottom() - 7 * ms
+    tick = 4 * ms
+    p.drawLine(QPointF(box.left() + pad, y), QPointF(box.left() + pad + px, y))
+    p.drawLine(QPointF(box.left() + pad, y - tick), QPointF(box.left() + pad, y + tick))
+    p.drawLine(QPointF(box.left() + pad + px, y - tick), QPointF(box.left() + pad + px, y + tick))
+    p.drawText(QPointF(box.left() + pad, y - 8 * ms), label)
+    p.restore()
 
 
 def paint_legend(
@@ -406,6 +453,38 @@ def paint_legend(
     )
 
 
+def render_map_image(
+    survey: sm.Survey,
+    plan_image: QImage | None,
+    grid: hm.HeatGrid | None,
+    spec: hm.LayerSpec,
+    values: list[float],
+    width_px: int,
+    coverage: QImage | None = None,
+    numbers: bool = True,
+    scale_bar: bool = False,
+) -> QImage:
+    """One layer's map on white paper, `width_px` wide, with the point numbers. For reports:
+    rings and numbers are enlarged to stay readable when the picture is printed smaller.
+    The legend is not part of it, and by default neither is the scale bar (it could hide a
+    measured point; the report draws its own beside the picture)."""
+    f = width_px / survey.plan.width
+    w, h = max(width_px, 1), max(round(survey.plan.height * f), 1)
+    img = QImage(w, h, QImage.Format.Format_RGB32)
+    style = SceneStyle(False, QColor("#ffffff"), QColor("#666666"), QColor("#0f6cbd"))
+    img.fill(style.paper)
+    heat = heat_images(grid, spec, False) if grid is not None else None
+    vp = Viewport()
+    vp.zoom, vp.ox, vp.oy = f, 0.0, 0.0
+    p = QPainter(img)
+    paint_scene(
+        p, vp, survey, plan_image, heat, grid, spec, values, style, QSize(w, h),
+        coverage=coverage, numbers=numbers, mark_scale=max(1.0, w / 700), scale_bar=scale_bar,
+    )  # fmt: skip
+    p.end()
+    return img
+
+
 class SurveyView(QWidget):
     """The floor plan with the heatmap on it. Click, drag to pan, wheel to zoom."""
 
@@ -437,6 +516,7 @@ class SurveyView(QWidget):
         self.pending: tuple[float, float] | None = None
         self.scale_marks: list[tuple[float, float]] = []
         self.mode = "measure"
+        self.show_numbers = False  # draw each point's number (the findings refer to them)
         self._press: QPointF | None = None
         self._last: QPointF | None = None
         self._panning = False
@@ -656,6 +736,7 @@ class SurveyView(QWidget):
             self.pending,
             self.scale_marks,
             self._coverage() if self.grid is not None else None,
+            self.show_numbers,
         )
         if self.working:
             self._paint_working(p, style)

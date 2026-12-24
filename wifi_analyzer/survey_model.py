@@ -37,6 +37,54 @@ MAX_SSID_CHARS = 64
 MIN_RSSI, MAX_RSSI = -130, 0
 BAND_CHOICES = (*parse.BANDS, parse.BAND_UNKNOWN)
 
+# Requirement profiles (0.4.0). Every number is this project's own choice, not a standard and
+# not a vendor figure; the user can edit all of them and the survey file keeps what was used.
+PROFILE_VOICE = "Voice and video"
+PROFILE_DATA = "General data"
+PROFILE_SCANNERS = "Handheld scanners"
+PROFILE_CUSTOM = "Custom"
+PROFILES = (PROFILE_VOICE, PROFILE_DATA, PROFILE_SCANNERS, PROFILE_CUSTOM)
+MIN_DBM, MAX_DBM = MIN_LEVEL_DBM, MAX_LEVEL_DBM  # one range for every dBm threshold
+MIN_COCHANNEL, MAX_COCHANNEL = 1, 20
+MAX_AP_NAMES = 5000
+MAX_AP_NAME_CHARS = 64
+
+
+@dataclass(frozen=True)
+class Requirement:
+    """What the site has to deliver: the profile name and the four numbers behind it.
+
+    primary_dbm: the strongest AP must be at least this strong.
+    second_dbm: the second-strongest AP (one more radio, not another SSID) at least this.
+    cochannel_max: at most this many APs (the strongest one included) on the strongest AP's
+        channel and band may be at or above cochannel_dbm."""
+
+    profile: str
+    primary_dbm: int
+    second_dbm: int
+    cochannel_max: int
+    cochannel_dbm: int
+
+    def __post_init__(self) -> None:
+        if self.profile not in PROFILES:
+            raise ValueError("unknown requirement profile")
+        for name in ("primary_dbm", "second_dbm", "cochannel_dbm"):
+            v = getattr(self, name)
+            if isinstance(v, bool) or not isinstance(v, int) or not MIN_DBM <= v <= MAX_DBM:
+                raise ValueError(f"{name} must be a whole number from {MIN_DBM} to {MAX_DBM}")
+        v = self.cochannel_max
+        if isinstance(v, bool) or not isinstance(v, int) or not MIN_COCHANNEL <= v <= MAX_COCHANNEL:
+            raise ValueError(f"cochannel_max must be from {MIN_COCHANNEL} to {MAX_COCHANNEL}")
+
+
+PRESETS: dict[str, Requirement] = {
+    PROFILE_VOICE: Requirement(PROFILE_VOICE, -67, -72, 2, -80),
+    PROFILE_DATA: Requirement(PROFILE_DATA, -70, -75, 3, -80),
+    PROFILE_SCANNERS: Requirement(PROFILE_SCANNERS, -72, -77, 3, -80),
+    PROFILE_CUSTOM: Requirement(PROFILE_CUSTOM, -70, -75, 3, -80),
+}
+DEFAULT_REQUIREMENT = PRESETS[PROFILE_VOICE]  # its primary level equals DEFAULT_LEVEL_DBM
+
 
 @dataclass(frozen=True)
 class Reading:
@@ -109,6 +157,8 @@ class Survey:
     _undo: list[tuple[str, int, Point | None]] = field(
         default_factory=list, compare=False, repr=False
     )
+    requirement: Requirement = DEFAULT_REQUIREMENT
+    ap_names: dict[str, str] = field(default_factory=dict)  # BSSID -> AP name (see heatmap)
 
     def add_point(self, point: Point) -> None:
         self.points.append(point)
@@ -146,6 +196,16 @@ class Survey:
     def set_radius(self, radius_m: float) -> None:
         if radius_m != self.radius_m:
             self.radius_m = radius_m
+            self.dirty = True
+
+    def set_requirement(self, requirement: Requirement) -> None:
+        if requirement != self.requirement:
+            self.requirement = requirement
+            self.dirty = True
+
+    def set_ap_names(self, names: dict[str, str]) -> None:
+        if names != self.ap_names:
+            self.ap_names = dict(names)
             self.dirty = True
 
     @property
