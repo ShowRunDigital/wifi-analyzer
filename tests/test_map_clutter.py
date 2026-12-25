@@ -973,7 +973,8 @@ class SmallWindowTests(DemoMapCase):
         need = sv.legend_content_height(legend.font())
         bar = legend.verticalScrollBar()
         self.assertGreaterEqual(legend.viewport().height() + bar.maximum(), need, where)
-        self.assertGreaterEqual(legend.height(), min(sv.LEGEND_MIN_SHOWN, need), where)
+        self.assertGreaterEqual(legend.height(), 44, where)  # a literal floor, not the constant
+        self.assertEqual(sv.LEGEND_MIN_SHOWN, 44)
 
     def test_the_whole_plan_is_in_view_and_clear_of_the_legend_in_every_mode(self):
         seen = 0
@@ -987,6 +988,34 @@ class SmallWindowTests(DemoMapCase):
                     self.assert_whole_plan_in_view(tab.window(), tab, size, (size, mode))
                     seen += 1
         self.assertEqual(seen, 6)
+
+    def test_the_compare_box_is_visible_beside_the_map_in_planning_at_both_sizes(self):
+        for size in self.SIZES:
+            with self.subTest(window=size):
+                self.assertTrue(self.window(size)[1].planner.compare.isHidden())  # measuring
+                tab = self.planning(size)
+                box = tab.planner.compare
+                self.assertFalse(box.isHidden())
+                self.assertFalse(box.visibleRegion().isEmpty())  # seen, with no scrolling
+                top = box.mapTo(tab.window(), box.rect().topLeft())
+                shown = QRectF(top.x(), top.y(), box.width(), box.height())
+                self.assertTrue(QRectF(tab.window().rect()).contains(shown), (size, shown))
+                self.assertTrue(box.isEnabled())
+                self.assertIn("prediction differs from what you measured", box.toolTip())
+                self.assertNotIn(box, tab.planner.findChildren(type(box)))  # not in the panel
+                self.assert_whole_plan_in_view(tab.window(), tab, size, size)
+                tab.set_planning(False)
+                settle()
+                self.assertTrue(box.isHidden())
+
+    def test_the_compare_box_says_why_when_it_is_disabled(self):
+        tab = self.planning(self.SIZES[0])
+        box = tab.planner.compare
+        with mock.patch.object(type(tab.planner), "compare_reason", lambda _s: "no AP matched"):
+            tab.planner._sync_compare()
+        self.assertFalse(box.isEnabled())
+        self.assertEqual(box.toolTip(), "no AP matched")
+        self.assertFalse(box.visibleRegion().isEmpty())  # still seen, so the reason can be read
 
     def test_the_guard_bites_on_a_legend_over_the_plan_and_a_window_that_grew(self):
         tab = self.tab_for("measure", self.SIZES[0])

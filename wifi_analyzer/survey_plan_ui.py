@@ -65,6 +65,12 @@ def _spin(
     return box
 
 
+COMPARE_TIP = (
+    "Shows where the prediction differs from what you measured: the prediction error at "
+    "each measured point, on the map"
+)
+
+
 class PlanPanel(QWidget):
     def __init__(self, tab: SurveyTab) -> None:
         super().__init__()
@@ -240,16 +246,11 @@ class PlanPanel(QWidget):
         col.addWidget(_label(pr.LIMITS_TEXT, muted=True))
 
         col.addWidget(_label("Prediction against the measured walk"))
+        # the box itself sits in the tab's layer row, beside the map, where it is seen at the
+        # smallest window without scrolling this panel (the tab places it, #30)
         self.compare = QCheckBox("Compare with my walk")
         self.compare.setAccessibleName("Compare with my walk")
         self.compare.toggled.connect(self._on_compare)
-        col.addWidget(self.compare)
-        col.addWidget(
-            _label(
-                "Shows where the prediction differs from what you measured.",
-                muted=True,
-            )
-        )
         self.summary = _label("", muted=True)
         col.addWidget(self.summary)
         self.errors = QPlainTextEdit()
@@ -785,9 +786,7 @@ class PlanPanel(QWidget):
         when it is both ticked and enabled."""
         reason = self.compare_reason()
         self.compare.setEnabled(not reason)
-        self.compare.setToolTip(
-            reason or "Show the prediction error at each measured point on the map"
-        )
+        self.compare.setToolTip(reason or COMPARE_TIP)
         on = self.compare.isChecked() and not reason
         if on != self.state.compare:
             self.state.compare = on
