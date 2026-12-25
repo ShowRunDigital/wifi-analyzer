@@ -74,7 +74,9 @@ class RepoFilesTests(unittest.TestCase):
             "no restconf",
         ):
             self.assertIn(needle, section)
-        self.assertIn("16 files", readme)
+        shots = 2 * (len(ui.TAB_NAMES) + len(ui.EXTRA_SHOTS))  # what --screenshots writes
+        self.assertEqual(shots, 20)
+        self.assertIn(f"{shots} files", readme)
 
     def test_guard_finds_a_step_without_the_timeout(self):
         wf = "      - name: One\n        run: x\n      - name: Two\n        timeout-minutes: 3\n"
