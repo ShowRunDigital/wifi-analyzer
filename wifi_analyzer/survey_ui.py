@@ -1341,17 +1341,50 @@ class SurveyTab(QWidget):
                 "has were kept.",
             )
             return False
-        self.survey.set_ap_names(names)
-        hm.set_ap_names(names)
+        self._install_names(names)
         heard = {r.bssid for p in self.survey.points for r in p.readings}
         matched = sum(1 for b in names if b in heard)
+        self.say(
+            f"Imported {len(names)} names; {matched} match access points heard in this survey."
+        )
+        return True
+
+    def _install_names(self, names: dict[str, str]) -> None:
+        self.survey.set_ap_names(names)
+        hm.set_ap_names(names)
         self.results.survey_changed()
         self._refresh_aps()
         self._rebuild_choices()
         self._apply_spec()
-        self.say(
-            f"Imported {len(names)} names; {matched} match access points heard in this survey."
-        )
+
+    def controller_names_preview(self, names: dict[str, str]) -> tuple[dict[str, str], int]:
+        """What "use the controller's AP names" would do: the names for the BSSIDs this survey
+        heard (exact BSSIDs only), and how many of them replace a different name."""
+        heard = {r.bssid for p in self.survey.points for r in p.readings}
+        use = {b: n for b, n in names.items() if b in heard}
+        replaced = sum(1 for b, n in use.items() if self.survey.ap_names.get(b, n) != n)
+        return use, replaced
+
+    def apply_controller_names(self, names: dict[str, str]) -> bool:
+        """Add the controller's names for the BSSIDs this survey heard to its AP names (the
+        other names are kept; a name for the same BSSID is replaced). All or nothing."""
+        if self._busy():
+            self.say("Wait for the measurement or the picture before using controller names.")
+            return False
+        use, _ = self.controller_names_preview(names)
+        if not use:
+            self.say("This survey has not heard any of the controller's radios: nothing named.")
+            return False
+        merged = {**self.survey.ap_names, **use}
+        if len(merged) > sm.MAX_AP_NAMES:
+            self.prompts.error(
+                self,
+                "AP names",
+                f"A survey can hold at most {sm.MAX_AP_NAMES} AP names. The names were not used.",
+            )
+            return False
+        self._install_names(merged)
+        self.say(f"Named {len(use)} access point BSSIDs heard in this survey from the controller.")
         return True
 
     # ----------------------------------------------------------------- exports

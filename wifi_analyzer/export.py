@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import os
+import re
 import tempfile
 from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
@@ -119,6 +120,22 @@ def scan_to_csv(path: Path | str, records: Iterable[BssRecord]) -> None:
         for r in records
     ]
     _write_csv(path, SCAN_HEADER, rows)
+
+
+_PLAIN_NUMBER = re.compile(r"-?[0-9]{1,12}(\.[0-9]{1,6})?")
+
+
+def _safe_cell(text: str) -> str:
+    """Formula protection for text. A plain number such as -45 is data, not text, and stays."""
+    return text if _PLAIN_NUMBER.fullmatch(text) else csv_safe(text)
+
+
+def controller_to_csv(
+    path: Path | str, header: Sequence[str], rows: Iterable[Sequence[str]]
+) -> None:
+    """The controller's radio table. Every cell came from a controller, so every cell is made
+    safe for a spreadsheet."""
+    _write_csv(path, header, [[_safe_cell(cell) for cell in row] for row in rows])
 
 
 def _iso(epoch: float) -> str:

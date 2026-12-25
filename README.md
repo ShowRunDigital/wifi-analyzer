@@ -1,11 +1,12 @@
 # wifi-analyzer
 
 A Windows 11 Wi-Fi analyzer, built to help improve Cisco wireless performance.
-This is **step 3** (0.6.0): a read-only scanner and connection monitor, a floor-plan walk
+This is **step 3** (0.7.0): a read-only scanner and connection monitor, a floor-plan walk
 survey with heatmaps, requirement results, findings, an AP inventory and a PDF report, a
 comparison of two walks of one plan, estimated AP positions and (new) predictive planning:
-walls and virtual APs on the plan, with a clearly marked prediction of the coverage. Later
-steps (Cisco 9800 data and monitor-mode capture) are not built.
+walls and virtual APs on the plan, with a clearly marked prediction of the coverage, and (new)
+a **Controller** tab that reads Cisco 9800 AP data, read-only, and sets it beside what the
+laptop hears. Monitor-mode capture is not built.
 
 It only reads and scans. It never connects, disconnects or changes Wi-Fi profiles.
 
@@ -98,7 +99,7 @@ WiFiAnalyzer.exe --self-test  no window shown: check parsing, export, heatmaps, 
 WiFiAnalyzer.exe --self-test --report result.txt   also write the result to a file
 WiFiAnalyzer.exe --screenshots DIR   render each tab, the survey Results page and the
                                      survey comparison and the planning mode (light and dark)
-                                     to PNG in DIR, then exit (14 files and info.txt)
+                                     to PNG in DIR, then exit (16 files and info.txt)
 WiFiAnalyzer.exe --help
 ```
 
@@ -157,11 +158,16 @@ Layout:
 | `predict_runner.py` | runs a prediction on a worker thread (no Qt) |
 | `survey_plan_ui.py` | the planning panel of the Survey tab (Qt) |
 | `survey_plan_view.py` | paints the prediction, walls, virtual APs and their legend (Qt) |
+| `controller_client.py` | the read-only RESTCONF client: GET only, HTTPS only, no redirects, certificate always checked (no Qt) |
+| `controller_model.py` | tolerant parsing of the four controller lists, exact BSSID matching, names for the survey (no Qt) |
+| `controller_capture.py` | the sanitised capture file: save and load (no Qt) |
+| `controller_runner.py` | runs one fetch at a time on a worker thread, drops stale results (no Qt) |
+| `controller_ui.py` | the Controller tab (Qt) |
 | `theme.py` | palette-driven colours (light and dark) and signal status colours |
 | `assets/app.ico` | the app icon, made by `tools/make_icon.py` |
 
 Only `ui.py`, `graphs.py`, `theme.py`, `survey_ui.py`, `survey_view.py`, `survey_results.py`,
-`survey_compare_view.py` and `report.py` import PySide6.
+`survey_compare_view.py`, `controller_ui.py` and `report.py` import PySide6.
 
 PyInstaller (6.22.3) is used only in CI (`.github/workflows/build.yml`), which
 builds with `--onefile --windowed`, excludes the Qt modules the app does not use,
@@ -360,7 +366,87 @@ coverage (planning)" section only when the survey has a scale and at least one v
   new calculation; a result that was computed from different inputs than the open ones (an
   edit, another scale, another survey) is dropped, never shown. The report waits for a
   prediction that matches the survey.
-- **Left out on purpose:** automatic AP placement, several floors, controller access.
+- **Left out on purpose:** automatic AP placement, several floors.
+
+## Controller data (Cisco 9800), read-only
+
+The **Controller** tab reads AP radios from a Cisco Catalyst 9800 wireless controller over
+RESTCONF and shows them next to the laptop's own scan: AP name, model, band, channel, width,
+transmit power, channel utilisation, client count, radio state and SSIDs, plus the signal the
+laptop hears from that radio (or "not heard"). Filter the table, export it to CSV, and offer the
+controller's AP names to the open survey (it asks first; exact BSSID matches only, nothing is
+guessed, and names for other BSSIDs are kept).
+
+**What the program does and cannot do**
+
+- It sends **GET requests to four fixed read-only paths and nothing else**. No other method
+  exists in the code (a test reads the source to prove it). It does not follow redirects, so
+  the credentials can never go to another host, and it uses HTTPS only.
+- The certificate and the host name are **always checked**. There is no switch to turn that
+  off. A self-signed or private-CA certificate fails with a clear message; choose the CA (or the
+  certificate) file in the **CA file** box to trust it instead of the system store.
+- The **password is typed each session**, kept only in memory (never in a file, log, error
+  message, survey, capture or report) and cleared when the window closes. The host and user
+  name are remembered only if you tick the box (default: no).
+- Requests are bounded: a timeout, a response size limit, one request per list per refresh,
+  **manual refresh by default**, and automatic refresh no faster than every 30 s.
+- Whatever the controller sends is untrusted: unknown or missing fields show as "unknown",
+  never invented. The channel width has no stated unit in the model, so it is shown as MHz
+  only for 20, 40, 80, 160 and 320; any other value is shown as sent, marked "unit unverified".
+
+**Use a dedicated account.** The documented requirement is privilege 15, and **a privilege-15
+account can also change the controller**. This program only reads, but the account you give it
+can do more, so create a dedicated account for it (and rotate its password), not your own.
+(A read-only role is documented for NETCONF only; whether a lower privilege works for these
+paths has not been checked.)
+
+**Controller-side setup: these are changes YOU make on the controller, not this program.**
+Make them yourself, in your own change process. Cisco documents the commands in the IOS XE 17.4
+RESTCONF chapter and in the Catalyst 9800 programmability deployment guide; the 17.12 chapter
+was not found, so check your release's documentation before you run anything.
+
+> **WARNING: read this before you type any `aaa` command.** Many production controllers already
+> use AAA (local, TACACS+ or RADIUS), and most already have `aaa new-model`. Re-entering the
+> `default` method lists **replaces** the existing ones and can lock administrators out (this is
+> general IOS behaviour, not something this project tested). First back up the configuration,
+> keep a console session open, and look at what is there now with `show run | section aaa`. If
+> the controller already uses AAA, do not paste the lines below: ask whoever owns AAA to add the
+> dedicated account in the way your network does it.
+
+```
+! 1. HTTPS server and RESTCONF (changes the controller)
+ip http secure-server
+restconf
+! 2. Only on a controller with no AAA yet (see the warning above; changes the controller)
+aaa new-model
+aaa authentication login default local
+aaa authorization exec default local
+! 3. A dedicated account (changes the controller). Cisco's examples show "username <name>
+!    privilege 15 ..."; using "secret" for the password is our inference.
+username <name> privilege 15 secret <a long random password>
+```
+
+To check that RESTCONF is running, use `show platform software yang-management process`.
+To undo (inferred, not from the guides): `no restconf` and remove the account
+(`no username <name>`). Do **not** remove `ip http secure-server` if the controller's web UI
+uses it.
+
+Give the controller a certificate your laptop trusts (or point **CA file** at the CA that signed
+it). The paths read are `/restconf/data/Cisco-IOS-XE-wireless-access-point-oper:access-point-oper-data/`
+(`ap-name-mac-map`, `capwap-data`, `radio-oper-data`) and
+`/restconf/data/Cisco-IOS-XE-wireless-rrm-oper:rrm-oper-data/rrm-measurement`, with
+`Accept: application/yang-data+json`.
+
+**Saving a capture for the author.** *Save capture...* writes the four responses with AP names,
+MAC addresses, IP addresses and SSIDs replaced consistently (the same real value always gets the
+same replacement, so the lists still join) and **every other text value replaced**. Only the fixed field
+names of the four lists are kept as object keys (any other key is replaced), and a known field
+keeps its value only if it is inside what that field can hold (a number in its range, an
+enumeration from a fixed set, a Cisco AP model number shape); anything else is replaced. So a
+field the program does not know shows up as `key-001` with its structure only. The file holds no host,
+user name or password. Open it and look before you send it. *Load capture...* shows such a
+file offline (marked as not live; its BSSIDs will not match your scan). `--demo` uses
+synthetic controller data and sends nothing.
 
 ## Security notes
 
@@ -429,6 +515,13 @@ following as untested until someone runs it:
   Windows really returns cached entries older than a requested scan, and how often, has
   not been observed on hardware.
 - The survey on a real adapter, with a real floor plan, on Windows 11, has not been run.
+- **0.7.0 controller data: nothing has been run against a real controller.** The paths and field
+  names come from the IOS XE 17.12.1 YANG files; the real JSON shape, the spelling of the
+  enumeration values as sent, the unit of `chan-width`, which privilege level is needed and the
+  RESTCONF behaviour for an empty list (204 or 404 are both treated as "nothing there") are
+  unverified. The client has been tested against a fake TLS layer only, never a socket, and the
+  Controller tab has been seen only on the offscreen platform. Use *Save capture...* on a real
+  controller and send the file back so the parser can be checked.
 - **0.6.0 planning**: the model's exponent for 2.4 and 6 GHz, the band frequencies, the
   default wall losses and the default transmit power are project assumptions; N = 31 at 5.2 GHz
   comes from a secondary source and the ITU text was not read. No prediction has been compared
