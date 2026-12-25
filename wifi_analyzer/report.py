@@ -747,8 +747,9 @@ def _section_positions(d: _Doc, a: an.Analysis, plan_image: QImage | None, mask:
         "Where each AP probably is, from where it was heard strongest (a weighted centre of "
         "its strongest readings). These are ESTIMATES, not measurements of where an AP is: "
         "one is placed within the walked area even if the AP is outside it. A low-confidence "
-        "estimate is drawn dashed and says why. A position placed by hand (solid diamond) is "
-        "the surveyor's word.",
+        'estimate is drawn dashed, labelled "(low)", and says why. A position placed by hand '
+        '(solid diamond, labelled "(hand)") is the surveyor\'s word. Every other AP label is '
+        "an estimate.",
         8.5,
         color=MUTED,
     )

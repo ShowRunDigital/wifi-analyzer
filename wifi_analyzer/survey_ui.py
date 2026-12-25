@@ -498,8 +498,8 @@ class SurveyTab(QWidget):
         )
         pl.addWidget(
             _label(
-                "Diamonds: dashed is an estimate ('low' = low confidence), solid is placed by "
-                "hand.",
+                "Diamonds: dashed is an estimate ('(low)' = low confidence), solid is placed by "
+                "hand and labelled '(hand)'.",
                 muted=True,
                 wrap=True,
             )

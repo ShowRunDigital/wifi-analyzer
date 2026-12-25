@@ -42,7 +42,7 @@ It only reads and scans. It never connects, disconnects or changes Wi-Fi profile
   choose a **Difference** layer (strongest signal, or second-strongest AP). See "Comparing two
   walks and AP positions" below.
 - **AP positions**: each AP is marked on the map where it was probably heard strongest, always
-  labelled as an *estimate* (a dashed outline and "low" where the confidence is low), and you
+  labelled as an *estimate* (a dashed outline, "(low)" after its label where the confidence is low; "(hand)" marks one you placed), and you
   can place or correct one by clicking the plan; those positions are saved in the survey file.
 - **Planning** (button on the Survey tab): before buying or moving an AP, draw walls (drywall,
   glass, coated glass, brick, concrete or custom, each with an editable loss in dB), place
@@ -299,7 +299,7 @@ All numbers and rules here are this project's own choices, not a standard.
   4 strongest readings (one per point) and places it at their centre, each weighted by its
   power relative to the strongest. An AP heard much louder at one point than anywhere else is
   placed at that point; one is never placed outside the walked points. Confidence is **low**
-  (drawn dashed, labelled "low", with the reasons listed in the Access points table and the
+  (drawn dashed, labelled "(low)", with the reasons listed in the Access points table and the
   report) if it was heard at fewer than 3 points, never stronger than -75 dBm, from readings
   spread more than 2 radii apart, or strongest on the edge of the walked area. It is never
   called high. **Place on the plan** (choose the AP, press the button, click the plan) stores

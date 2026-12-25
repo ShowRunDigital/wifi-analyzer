@@ -74,6 +74,7 @@ def _scv() -> ModuleType:
 LEGEND_HEIGHT = 90  # px; an exported picture adds EXPORT_KEY_HEIGHT for the AP diamonds
 EXPORT_KEY_HEIGHT = 20
 HIT_RADIUS_PX = 9.0
+HIT_WALL_PX = 6.0  # how near the pointer must be to a wall to read its loss
 HIT_AP_PX = 12.0  # how near the pointer must be to an AP marker to read its details
 HALO = 1.2  # px (times mark scale) of paper colour round a label
 BAR_CORNERS = ("bl", "br", "tr", "tl")  # where the scale bar goes, first choice first
@@ -387,6 +388,14 @@ def paint_scene(
         p.drawEllipse(QPointF(sx, sy), 5, 5)
     if bar is not None:
         _paint_scale_bar(p, bar, style, ms)
+
+
+def _segment_distance(x: float, y: float, w: sm.Wall) -> float:
+    """Distance from (x, y) to the wall's line segment, in plan pixels."""
+    dx, dy = w.x2 - w.x1, w.y2 - w.y1
+    n = dx * dx + dy * dy
+    t = 0.0 if n == 0 else max(0.0, min(1.0, ((x - w.x1) * dx + (y - w.y1) * dy) / n))
+    return math.hypot(x - (w.x1 + t * dx), y - (w.y1 + t * dy))
 
 
 def point_boxes(vp: Viewport, points: list, ms: float, numbers: bool) -> list[QRectF]:
@@ -866,6 +875,14 @@ class SurveyView(QWidget):
                 (math.hypot(ap.x - x, ap.y - y), _spv().ap_detail(i, ap))
                 for i, ap in enumerate(self.survey.virtual_aps)
             ]
+            table = dict(self.survey.wall_losses)
+            for n, w in enumerate(self.survey.walls):
+                d = _segment_distance(x, y, w) * self.vp.zoom
+                if d <= HIT_WALL_PX:
+                    loss = _spv().pr.wall_db(w, table)
+                    found.append(
+                        (d * 1.5 / self.vp.zoom, f"Wall {n + 1}: {w.material}, {loss:g} dB")
+                    )
             walk = self.plan.walk
             if walk is not None:
                 for n in sorted({e.point for e in walk.entries}):
@@ -913,7 +930,12 @@ class SurveyView(QWidget):
         s = self.survey
         pw, ph = s.plan.width, s.plan.height
         font = self.font()
-        banner = _spv().banner_box(font, 1.0) if self.plan is not None else None
+        banner = None
+        if self.plan is not None:  # the banner and, beside it, the note that labels are hidden
+            spv = _spv()
+            banner = spv.banner_box(font, 1.0).united(
+                spv.hidden_note_box(font, 1.0, spv.HIDDEN_WORST, width)
+            )
         bar = scale_bar_size(s, 1.0, font)
         top = bottom = 8.0
         for _ in range(3):

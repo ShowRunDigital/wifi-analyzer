@@ -8,8 +8,10 @@ carry grey vertical stripes (visibly unlike every class), and unpainted paper me
 measured there. The walks are told apart by shape: the after walk's points are circles, the
 before walk's are squares.
 
-AP positions are diamonds. An ESTIMATE is a dashed hollow diamond whose label says "estimate"
-(and "low confidence" when it is); a position placed by hand is a solid diamond with a cross.
+AP positions are diamonds. An ESTIMATE is a dashed hollow diamond labelled "AP n" (with "(low)"
+after it when the confidence is low); a position placed by hand is a solid diamond with a cross
+labelled "AP n (hand)". The key under the map says the same words, and the readout and tooltip
+have the long form ("AP 1 estimate (low)").
 """
 
 from __future__ import annotations
@@ -159,8 +161,12 @@ def mark_label(pos: sa.ApPosition) -> str:
 
 
 def mark_short(pos: sa.ApPosition) -> str:
-    """What is written beside the diamond: the dashes and the key say the rest."""
-    return f"AP {pos.number}"
+    """What is written beside the diamond (screen, PNG and PDF alike): the number, '(low)' for
+    a low-confidence estimate and '(hand)' for a position placed by hand. The key explains
+    them; the readout has the long form."""
+    if not pos.is_estimate:
+        return f"AP {pos.number} (hand)"
+    return f"AP {pos.number}" + (" (low)" if pos.low else "")
 
 
 def paint_ap_marks(
@@ -314,7 +320,7 @@ def paint_ap_key(p: QPainter, rect: QRectF, style: SceneStyle) -> None:
     y = rect.bottom() - fm.height() - 3
     x = rect.left() + 8
     cy = y + fm.height() / 2
-    first = "AP estimate (dashed, 'low' = low confidence)"
+    first = "AP n: estimated position (dashed; (low) = low confidence)"
     p.save()
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     pen = QPen(style.ink, 1.5, Qt.PenStyle.DashLine)
@@ -329,7 +335,7 @@ def paint_ap_key(p: QPainter, rect: QRectF, style: SceneStyle) -> None:
     p.setBrush(style.accent)
     p.drawPolygon(_diamond(QPointF(x2 + 7, cy), 6))
     p.setPen(style.ink)
-    p.drawText(QPointF(x2 + 18, y + fm.ascent()), "AP placed by hand")
+    p.drawText(QPointF(x2 + 18, y + fm.ascent()), "AP n (hand): placed by hand")
     p.restore()
 
 

@@ -3,6 +3,7 @@ other or a measured point, the scale bar and the PREDICTION banner sit clear of 
 and the 'Not painted' swatch is the legend's own ground. Offscreen; checks computed
 rectangles, not pixels, wherever it can."""
 
+import dataclasses
 import unittest
 from unittest import mock
 
@@ -246,6 +247,214 @@ class FitTests(DemoMapCase):
         )
 
 
+class Recorder:
+    """A painter stand-in that remembers every string drawn and passes everything on."""
+
+    def __init__(self, painter):
+        self._p = painter
+        self.texts = []
+
+    def drawText(self, *args):
+        self.texts.append(args[-1])
+        return self._p.drawText(*args)
+
+    def __getattr__(self, name):
+        return getattr(self._p, name)
+
+
+class HiddenLabelTests(DemoMapCase):
+    """Labels that find no room are left off the screen, and the map says so (#26 round 2)."""
+
+    planning = PlanningMapTests.planning
+    grab_labels = PlanningMapTests.grab_labels
+
+    def spy_note(self, tab):
+        notes = []
+        real = spv.paint_hidden_note
+        with mock.patch.object(
+            spv,
+            "paint_hidden_note",
+            lambda p, st, text, ms, w=None: (notes.append(text), real(p, st, text, ms, w)),
+        ):
+            labels = self.grab_labels(tab)
+        return labels, notes
+
+    def test_the_largest_errors_choose_first_and_the_smallest_are_the_ones_hidden(self):
+        tab = self.planning(WINDOWS[0])
+        view, state = tab.view, tab.planner.state
+        groups = spv.error_groups(state.walk)
+        # distinct sizes, in an order that is not the order of the points
+        sizes = {n: float((k * 7) % len(groups) + 1) for k, (n, _t, _w) in enumerate(groups)}
+        entries = tuple(dataclasses.replace(e, error_db=sizes[e.point]) for e in state.walk.entries)
+        walk = dataclasses.replace(state.walk, entries=entries)
+        shown_state = dataclasses.replace(state, walk=walk)
+        with mock.patch.object(lb, "BUDGET", 0):  # room for the first label chosen only
+            out = spv.plan_labels(
+                view.survey, shown_state, list(view.survey.walls), list(view.survey.virtual_aps),
+                dict(view.survey.wall_losses), view.vp, view.size(), 1.0, view.font(), [],
+            )  # fmt: skip
+        kept = [i for i, (_t, b) in enumerate(out.errors) if b is not None]
+        self.assertEqual(len(kept), 1)
+        biggest = max(range(len(groups)), key=lambda i: sizes[groups[i][0]])
+        self.assertEqual(kept, [biggest])
+        self.assertEqual(out.hidden_errors, len(groups) - 1)
+
+    def test_the_screen_says_how_many_error_numbers_are_hidden(self):
+        tab = self.planning(WINDOWS[0])
+        groups = spv.error_groups(tab.planner.state.walk)
+        with mock.patch.object(lb, "BUDGET", -1):  # the work budget is spent: none can be placed
+            labels, notes = self.spy_note(tab)
+        self.assertEqual(labels.hidden_errors, len(groups))
+        self.assertEqual(notes[-1], spv.hidden_text(len(groups), labels.hidden_walls))
+        view = tab.view
+        with mock.patch.object(lb, "BUDGET", -1):  # no walls drawn: only the numbers go
+            only = spv.plan_labels(
+                view.survey, tab.planner.state, [], list(view.survey.virtual_aps),
+                {}, view.vp, view.size(), 1.0, view.font(), [],
+            )  # fmt: skip
+        self.assertEqual(
+            only.note(), f"{len(groups)} error numbers hidden; hover a ring or zoom in"
+        )
+        # the control: with room, nothing is hidden and nothing is said
+        labels, notes = self.spy_note(tab)
+        self.assertEqual(bool(notes), labels.hidden_errors > 0 or labels.hidden_walls > 0)
+        self.assertEqual(spv.hidden_text(0, 0), "")
+
+    def test_the_note_is_drawn_in_the_banner_row_and_leaves_room_in_the_fit(self):
+        tab = self.planning(WINDOWS[0])
+        view = tab.view
+        text = spv.hidden_text(5, 0)
+        img = QImage(700, 60, QImage.Format.Format_RGB32)
+        img.fill(QColor("#ffffff"))
+        p = QPainter(img)
+        rec = Recorder(p)
+        spv.paint_hidden_note(
+            rec, SceneStyle(False, QColor("#fff"), QColor("#666"), QColor("#06f")), text, 1.0
+        )
+        p.end()
+        self.assertIn(text, rec.texts)
+        note = spv.hidden_note_box(view.font(), 1.0, text, 2000)
+        banner = spv.banner_box(view.font(), 1.0)
+        self.assertGreaterEqual(note.left(), banner.right())
+        self.assertEqual(note.top(), banner.top())
+        s = view.survey
+        plan = QRectF(
+            view.vp.ox, view.vp.oy, s.plan.width * view.vp.zoom, s.plan.height * view.vp.zoom
+        )
+        self.assertFalse(plan.intersects(note.adjusted(0, 0, 0, 0)) and note.top() < plan.top())
+        for size in WINDOWS:  # the worst note, in a view of each window's size
+            v = self.planning(size).view
+            sv_ = v.survey
+            pl = QRectF(v.vp.ox, v.vp.oy, sv_.plan.width * v.vp.zoom, sv_.plan.height * v.vp.zoom)
+            worst = spv.hidden_note_box(v.font(), 1.0, spv.HIDDEN_WORST, v.width())
+            self.assertFalse(worst.intersects(pl), size)
+            self.assertLessEqual(worst.right(), v.width(), size)  # wraps under the banner
+        self.assertFalse(plan.isNull())
+
+    def test_exports_and_the_report_picture_never_drop_an_error_number(self):
+        tab = self.planning(WINDOWS[0])
+        view, s = tab.view, tab.survey
+        n = len(spv.error_groups(tab.planner.state.walk))
+        seen = []
+        real = spv.plan_labels
+
+        def spy(*a, **k):
+            out = real(*a, **k)
+            seen.append(out)
+            return out
+
+        with mock.patch.object(lb, "BUDGET", -1), mock.patch.object(spv, "plan_labels", spy):
+            pred = tab.planner.state.prediction
+            spv.render_prediction_image(s, None, pred, "strongest", 700, tab.planner.state.walk)
+            report_picture = seen.pop()
+            view.render_export()
+            png = seen.pop()
+            view.grab()  # the control: the same crowd on the screen does hide them
+            screen = seen.pop()
+        for name, out in (("report picture", report_picture), ("png export", png)):
+            self.assertEqual(len(out.errors), n, name)
+            self.assertEqual(out.hidden_errors, 0, name)
+            self.assertEqual(out.note(), "", name)
+        self.assertEqual(screen.hidden_errors, n)
+
+    def test_a_wall_loss_is_beside_its_wall_inside_the_plan_or_left_off_and_said(self):
+        for size in WINDOWS:
+            with self.subTest(window=size):
+                tab = self.planning(size)
+                view = tab.view
+                s = view.survey
+                labels = self.grab_labels(tab)
+                plan = lb.Box(
+                    view.vp.ox,
+                    view.vp.oy,
+                    s.plan.width * view.vp.zoom,
+                    s.plan.height * view.vp.zoom,
+                )
+                self.assertTrue(labels.walls)
+                for i, (text, box) in labels.walls.items():
+                    if box is None:
+                        continue
+                    self.assertTrue(
+                        box.x >= plan.x - 0.5 and box.right <= plan.right + 0.5
+                        and box.y >= plan.y - 0.5 and box.bottom <= plan.bottom + 0.5,
+                        f"wall {i} label {text} is outside the plan",
+                    )  # fmt: skip
+        with mock.patch.object(lb, "BUDGET", -1):
+            tab = self.planning(WINDOWS[1])
+            labels = self.grab_labels(tab)
+        self.assertEqual(labels.hidden_walls, len(labels.walls))
+        self.assertIn("wall losses hidden", labels.note())
+        self.assertEqual(
+            spv.hidden_text(2, 3), "2 error numbers, 3 wall losses hidden; hover or zoom in"
+        )
+
+    def test_hovering_a_wall_reads_its_loss(self):
+        tab = self.planning(WINDOWS[0])
+        w = tab.survey.walls[0]
+        mx, my = (w.x1 + w.x2) / 2, (w.y1 + w.y2) / 2
+        self.assertIn("6 dB", tab.view.value_text_at(mx, my))
+        self.assertIn("Wall 1", tab.view.value_text_at(mx, my))
+
+
+class CompareLabelTests(unittest.TestCase):
+    def marks(self):
+        sa = scv.sa
+        return [
+            sa.ApPosition(1, 100.0, 100.0, "estimate", "low", ("r",), 2, None),
+            sa.ApPosition(2, 300.0, 100.0, "by hand", "", (), 0, None),
+            sa.ApPosition(3, 200.0, 150.0, "estimate", "fair", (), 4, None),
+        ]
+
+    def drawn(self, fn, *args):
+        img = QImage(400, 200, QImage.Format.Format_RGB32)
+        img.fill(QColor("#ffffff"))
+        p = QPainter(img)
+        rec = Recorder(p)
+        fn(rec, *args)
+        p.end()
+        return set(rec.texts)
+
+    def test_the_drawn_labels_say_low_and_hand_and_the_key_says_what_they_mean(self):
+        style = SceneStyle(False, QColor("#fff"), QColor("#666"), QColor("#06f"))
+        vp = Viewport()
+        vp.zoom, vp.ox, vp.oy = 1.0, 0.0, 0.0
+        texts = self.drawn(scv.paint_ap_marks, vp, style, self.marks(), 1.0, QSize(400, 200))
+        self.assertEqual(texts, {"AP 1 (low)", "AP 2 (hand)", "AP 3"})
+        key = " ".join(self.drawn(scv.paint_ap_key, QRectF(0, 0, 1000, 40), style))
+        self.assertIn("estimated position", key)
+        self.assertIn("(low)", key)
+        self.assertIn("(hand)", key)
+
+    def test_the_picture_for_the_report_uses_the_same_label_words(self):
+        seen = []
+        real = scv.mark_short
+        with mock.patch.object(scv, "mark_short", lambda m: (seen.append(real(m)), real(m))[1]):
+            snap = syn.demo_survey()
+            scv.render_ap_image(snap, None, self.marks(), 400)
+        self.assertIn("AP 1 (low)", seen)
+        self.assertIn("AP 2 (hand)", seen)
+
+
 class CompareMapTests(DemoMapCase):
     def compare(self, size):
         _win, tab = self.window(size)
@@ -285,7 +494,7 @@ class CompareMapTests(DemoMapCase):
                         free += 1
                 self.assertGreaterEqual(free, len(boxes) - 1)  # where space allows
                 self.assert_bar_clear(view)
-                self.assertEqual(scv.mark_short(marks[0]), f"AP {marks[0].number}")
+                self.assertTrue(scv.mark_short(marks[0]).startswith(f"AP {marks[0].number}"))
                 self.assertIn("estimate", scv.mark_label(marks[0]))
 
 

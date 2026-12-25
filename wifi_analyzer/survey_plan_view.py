@@ -189,14 +189,72 @@ class PlanLabels:
 
     aps: list[tuple[str, Box]] = field(default_factory=list)
     errors: list[tuple[str, Box | None]] = field(default_factory=list)  # None: no room
-    walls: dict[int, tuple[str, Box]] = field(default_factory=dict)
+    walls: dict[int, tuple[str, Box | None]] = field(default_factory=dict)  # None: no room
 
     def all_boxes(self) -> list[Box]:
         return (
             [b for _t, b in self.aps]
             + [b for _t, b in self.errors if b is not None]
-            + [b for _t, b in self.walls.values()]
+            + [b for _t, b in self.walls.values() if b is not None]
         )
+
+    @property
+    def hidden_errors(self) -> int:
+        return sum(1 for _t, b in self.errors if b is None)
+
+    @property
+    def hidden_walls(self) -> int:
+        return sum(1 for _t, b in self.walls.values() if b is None)
+
+    def note(self) -> str:
+        """What the map says when it had no room for every label ('' when it had)."""
+        return hidden_text(self.hidden_errors, self.hidden_walls)
+
+
+def hidden_text(errors: int, walls: int) -> str:
+    if errors and walls:
+        return f"{errors} error numbers, {walls} wall losses hidden; hover or zoom in"
+    if errors:
+        return f"{errors} error numbers hidden; hover a ring or zoom in"
+    if walls:
+        return f"{walls} wall losses hidden; hover a wall or zoom in"
+    return ""
+
+
+def hidden_note_box(font: QFont, ms: float, text: str, view_w: float | None = None) -> QRectF:
+    """The plate for the hidden-labels note: in the banner's row, to its right; under the
+    banner when a view only `view_w` wide has no room for it there."""
+    b = banner_box(font, ms)
+    f = QFont(font)
+    f.setPixelSize(max(round(12 * ms), 7))
+    w = QFontMetrics(f).horizontalAdvance(text) + 12 * ms
+    x = b.right() + 8 * ms
+    if view_w is not None and x + w > view_w - 8 * ms:
+        return QRectF(b.left(), b.bottom() + 4 * ms, w, b.height())
+    return QRectF(x, b.top(), w, b.height())
+
+
+HIDDEN_WORST = hidden_text(999, 99)  # the longest the note gets, for the room to leave for it
+
+
+def paint_hidden_note(
+    p: QPainter, style: SceneStyle, text: str, ms: float, view_w: float | None = None
+) -> None:
+    p.save()
+    font = p.font()
+    font.setPixelSize(max(round(12 * ms), 7))
+    p.setFont(font)
+    fm = QFontMetrics(font)
+    box = hidden_note_box(p.font(), ms, text, view_w)
+    p.setPen(QPen(style.muted, 1))
+    p.setBrush(style.paper)
+    p.drawRect(box)
+    p.setPen(style.ink)
+    p.drawText(
+        QPointF(box.left() + 6 * ms, box.top() + (box.height() - fm.height()) / 2 + fm.ascent()),
+        text,
+    )
+    p.restore()
 
 
 def error_detail(walk: pr.WalkError, index: int) -> str:
@@ -218,14 +276,19 @@ def _text_item(
     return Item(cx, cy, r, fm.horizontalAdvance(text) + 2 * halo, fm.height(), also)
 
 
-def error_groups(walk: pr.WalkError) -> list[tuple[int, str]]:
-    """One (point index, text) per ring: a point heard against two matched virtual APs has
-    one ring and one label with an error per AP, in AP order ('+2/-4')."""
+def error_groups(walk: pr.WalkError) -> list[tuple[int, str, float]]:
+    """One (point index, text, largest absolute error) per ring: a point heard against two
+    matched virtual APs has one ring and one label with an error per AP, in AP order
+    ('+2/-4')."""
     by_point: dict[int, list[pr.PointError]] = {}
     for e in walk.entries:
         by_point.setdefault(e.point, []).append(e)
     return [
-        (n, "/".join(f"{e.error_db:+.0f}" for e in sorted(es, key=lambda e: e.ap)))
+        (
+            n,
+            "/".join(f"{e.error_db:+.0f}" for e in sorted(es, key=lambda e: e.ap)),
+            max(abs(e.error_db) for e in es),
+        )
         for n, es in by_point.items()
     ]
 
@@ -257,6 +320,10 @@ def plan_labels(
     fixed = [Box(r.x(), r.y(), r.width(), r.height()) for r in (avoid or [])]
     b = banner_box(font, ms)
     fixed.append(Box(b.x(), b.y(), b.width(), b.height()).inflated(2 * ms))
+    n = hidden_note_box(
+        font, ms, HIDDEN_WORST, size.width()
+    )  # kept free in case labels end up hidden
+    fixed.append(Box(n.x(), n.y(), n.width(), n.height()).inflated(2 * ms))
     ap_font, err_font = _bold(font, 11, ms), _bold(font, 10, ms)
     # markers of the virtual APs (and the ring that shows one is selected)
     centres = []
@@ -272,10 +339,12 @@ def plan_labels(
     # error rings and where their numbers go unless something else is in the way
     walk = state.walk
     rings: list[tuple[str, QPointF]] = []
+    worsts: list[float] = []
     if walk is not None:
-        for n, text in error_groups(walk):
+        for n, text, worst in error_groups(walk):
             pt = survey.points[n]
             rings.append((text, QPointF(*vp.to_screen(pt.x, pt.y))))
+            worsts.append(worst)
     err_items = [_text_item(err_font, t, c.x(), c.y(), 4 * ms + 1, ms) for t, c in rings]
     for _t, c in rings:
         fixed.append(_box(c, 4 * ms + 1.5 * ms))
@@ -288,7 +357,12 @@ def plan_labels(
     placed = place(ap_items, bounds, fixed, gap=3 * ms)
     out.aps = list(zip(ap_texts, placed, strict=True))
     fixed += [bx for bx in placed if bx is not None]
-    placed = place(err_items, bounds, fixed, gap=2 * ms, drop=not keep_all)
+    # the largest errors choose first, so a big one is never hidden while a small one is shown
+    order = sorted(range(len(err_items)), key=lambda k: (-worsts[k], k))
+    got = place([err_items[k] for k in order], bounds, fixed, gap=2 * ms, drop=not keep_all)
+    placed = [None] * len(err_items)
+    for k, bx in zip(order, got, strict=True):
+        placed[k] = bx
     out.errors = [(t, bx) for (t, _c), bx in zip(rings, placed, strict=True)]
     fixed += [bx for bx in placed if bx is not None]
     if len(walls) <= MAX_WALL_LABELS or state.sel_wall is not None:
@@ -308,7 +382,9 @@ def plan_labels(
             )
             idx.append((i, text))
             items.append(_text_item(wall_font, text, mid[0], mid[1], 3 * ms, ms, along))
-        placed = place(items, bounds, fixed, gap=2 * ms)
+        # a wall's loss stays inside the plan beside its wall, or is left off (and said so)
+        plan = Box(vp.ox, vp.oy, survey.plan.width * vp.zoom, survey.plan.height * vp.zoom)
+        placed = place(items, plan, fixed, gap=2 * ms, drop=not keep_all)
         out.walls = {i: (t, bx) for (i, t), bx in zip(idx, placed, strict=True)}
     return out
 
@@ -346,7 +422,7 @@ def paint_walls(
         p.setPen(pen)
         p.drawLine(QPointF(*a), QPointF(*b))
         if labels is not None:
-            if i in labels.walls:
+            if i in labels.walls and labels.walls[i][1] is not None:
                 text, box = labels.walls[i]
                 _draw_label(p, text, box, style, ms)
         elif label_all or i == selected:
@@ -426,7 +502,7 @@ def paint_errors(
     font.setPixelSize(max(round(10 * ms), 6))
     font.setBold(True)
     p.setFont(font)
-    for n, (index, text) in enumerate(error_groups(walk)):
+    for n, (index, text, _worst) in enumerate(error_groups(walk)):
         pt = survey.points[index]
         sx, sy = vp.to_screen(pt.x, pt.y)
         p.setPen(QPen(style.ink, 1.5 * ms))
@@ -470,7 +546,8 @@ def scene_over(
     numbers_only: bool = False,
     keep_all: bool = False,
 ) -> Overlay:
-    """The `over` hook of paint_scene for planning: walls, virtual APs, errors, the banner."""
+    """The `over` hook of paint_scene for planning: walls, virtual APs, errors, the banner,
+    and a note when the screen had no room for every number."""
     walk = state.walk
 
     def paint(p: QPainter, vp: Viewport, style: SceneStyle, size: QSize, ms: float) -> None:
@@ -497,6 +574,8 @@ def scene_over(
             p, vp, style, aps, state.sel_ap, state.drag, ms, size, numbers_only, labels
         )
         paint_banner(p, style, ms)
+        if labels.note():
+            paint_hidden_note(p, style, labels.note(), ms, size.width())
         if note:
             paint_note(p, style, note, ms)
 
