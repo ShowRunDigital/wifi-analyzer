@@ -911,10 +911,16 @@ class SurveyView(QWidget):
         return min(found)[1] if found else ""
 
     def value_text_at(self, x: float, y: float) -> str:
-        """What the layer is at a plan position, in words (for the hover readout)."""
+        """What the layer is at a plan position, in words (for the hover readout). Where an
+        AP, wall or ring label sits on the position too, its full words follow the value, so
+        neither hides the other."""
         detail = "" if self.working else self.detail_at(x, y)
-        if detail:
-            return detail
+        base = self._layer_text_at(x, y)
+        if detail and base:
+            return f"{base}; {detail}"
+        return detail or base
+
+    def _layer_text_at(self, x: float, y: float) -> str:
         if self.plan is not None:
             return _spv().hover_text(self.plan, self.survey, x, y)
         if self.diff_kind is not None:

@@ -853,6 +853,82 @@ class CompareMapTests(DemoMapCase):
                 self.assertIn("estimate", scv.mark_label(marks[0]))
 
 
+class HoverBothTests(DemoMapCase):
+    """Where an AP marker, wall or error ring sits on a spot, the hover readout gives the
+    layer's value there and the label's full words, so neither hides the other."""
+
+    compare = CompareMapTests.compare
+    planning = PlanningMapTests.planning
+
+    def test_an_ap_estimate_on_a_point_keeps_the_layers_value_on_every_layer(self):
+        _win, tab = self.window(WINDOWS[0])
+        view = tab.view
+        self.assertTrue(view.ap_marks)
+        mark = view.ap_marks[0]
+        label = scv.mark_label(mark)
+        checked = 0
+        for kind in (hm.STRONGEST, hm.SECOND, hm.AP_COUNT, hm.OVERLAP, hm.CONNECTED):
+            with self.subTest(layer=kind):
+                tab.set_layer(kind)
+                view.refresh_now()
+                base = view._layer_text_at(mark.x, mark.y)
+                self.assertTrue(base, kind)  # collected: the layer says something there
+                text = view.value_text_at(mark.x, mark.y)
+                self.assertIn(base, text)
+                self.assertIn(label, text)
+                checked += 1
+        self.assertEqual(checked, 5)
+        # the control: away from every marker the text is the value alone
+        self.assertEqual(view.detail_at(-500.0, -500.0), "")
+        self.assertEqual(view.value_text_at(-500.0, -500.0), view._layer_text_at(-500.0, -500.0))
+
+    def test_the_guard_bites_when_the_label_replaces_the_value(self):
+        _win, tab = self.window(WINDOWS[0])
+        view = tab.view
+        mark = view.ap_marks[0]
+        base = view._layer_text_at(mark.x, mark.y)
+        with mock.patch.object(type(view), "value_text_at",
+                               lambda self, x, y: self.detail_at(x, y)):  # fmt: skip
+            self.assertNotIn(base, view.value_text_at(mark.x, mark.y))
+
+    def test_the_difference_layers_keep_their_value_under_an_ap_estimate(self):
+        tab = self.compare(WINDOWS[0])
+        view = tab.view
+        marks = view._marks()
+        self.assertTrue(marks)
+        seen = 0
+        for kind in view.comparison.diffs:
+            tab.view.set_diff(kind)
+            settle()
+            for m in marks:
+                base = view._layer_text_at(m.x, m.y)
+                text = view.value_text_at(m.x, m.y)
+                self.assertIn(base, text, kind)
+                self.assertIn(scv.mark_label(m), text, kind)
+                seen += 1
+        self.assertGreater(seen, 3)
+
+    def test_planning_keeps_the_prediction_under_an_ap_wall_or_ring(self):
+        tab = self.planning(WINDOWS[0])
+        view = tab.view
+        s = view.survey
+        spots = [(a.x, a.y) for a in s.virtual_aps[:2]]
+        rings = spv.error_rings(s, view.plan.shown_walk)
+        self.assertTrue(rings)
+        spots.append((rings[0].x, rings[0].y))
+        seen = 0
+        for x, y in spots:
+            base = view._layer_text_at(x, y)
+            detail = view.detail_at(x, y)
+            self.assertIn("PREDICTION", base)
+            self.assertTrue(detail)
+            text = view.value_text_at(x, y)
+            self.assertIn(base, text)
+            self.assertIn(detail, text)
+            seen += 1
+        self.assertEqual(seen, 3)
+
+
 class SmallWindowTests(DemoMapCase):
     """The whole plan is in the visible map at the smallest window and the next size up, in
     every mode, and none of it is under the legend (#30)."""
