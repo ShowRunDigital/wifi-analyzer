@@ -243,11 +243,11 @@ class ThemeStyleTests(unittest.TestCase):
             on = self.draw_one("check", tokens, "on")
             off = self.draw_one("check", tokens, "off")
             part = self.draw_one("check", tokens, "partial")
-            mark = QColor(tokens.onaccent).rgb()
             self.assertGreater(self.count(on, tokens.onaccent), 4, tokens.name)
             self.assertNotEqual(on, part)
             self.assertGreater(self.count(part, tokens.onaccent), 4)
-            self.assertNotEqual(mark, 0)
+            self.assertEqual(self.count(off, tokens.accent), 0, "an empty box has no accent fill")
+            self.assertNotEqual(on, off)
 
     def test_a_disabled_box_still_has_a_visible_edge(self):
         for tokens in (theme.LIGHT, theme.DARK):
