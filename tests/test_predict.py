@@ -190,6 +190,19 @@ class JointTests(unittest.TestCase):
         apart = [wall(40, -20, 40, 20, 5.0), wall(60, -20, 60, 20, 5.0)]
         self.assertAlmostEqual(self.lost(apart), 10.0, places=9)
 
+    def test_collinear_pieces_from_the_same_end_running_the_same_way_are_not_joined(self):
+        # both start at (50, 0) and run towards +y, one inside the other: that is two walls
+        # drawn on top of each other (each counts), not one wall in two pieces
+        same = [((50.0, 0.0), (50.0, 20.0), 5.0), ((50.0, 0.0), (50.0, 40.0), 5.0)]
+        self.assertEqual(len(pr._joined(same)), 2)
+        self.assertEqual(sorted(pr._joined(same)), sorted(same))
+        self.assertAlmostEqual(
+            self.lost([wall(50, 0, 50, 20, 5.0), wall(50, 0, 50, 40, 5.0)]), 10.0
+        )
+        # the negative case: the same pieces end to end (opposite sides of the joint) do join
+        chain = [((50.0, 0.0), (50.0, 20.0), 5.0), ((50.0, 0.0), (50.0, -20.0), 5.0)]
+        self.assertEqual(len(pr._joined(chain)), 1)
+
     def test_the_pieces_drawn_in_the_demo_are_untouched(self):
         s = syn.demo_survey()
         inp = pr.input_from(s)

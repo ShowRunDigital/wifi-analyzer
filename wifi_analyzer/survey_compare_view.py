@@ -8,20 +8,23 @@ carry grey vertical stripes (visibly unlike every class), and unpainted paper me
 measured there. The walks are told apart by shape: the after walk's points are circles, the
 before walk's are squares.
 
-AP positions are diamonds. An ESTIMATE is a dashed hollow diamond whose label says "estimate"
-(and "low confidence" when it is); a position placed by hand is a solid diamond with a cross.
+AP positions are diamonds. An ESTIMATE is a dashed hollow diamond labelled "AP n" (with "(low)"
+after it when the confidence is low); a position placed by hand is a solid diamond with a cross
+labelled "AP n (hand)". The key under the map says the same words, and the readout and tooltip
+have the long form ("AP 1 estimate (low)").
 """
 
 from __future__ import annotations
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt
-from PySide6.QtGui import QBrush, QColor, QFontMetrics, QImage, QPainter, QPen, QPolygonF
+from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QImage, QPainter, QPen, QPolygonF
 
 from . import heatmap as hm
 from . import survey_aps as sa
 from . import survey_compare as sc
 from . import survey_model as sm
-from .survey_view import SceneStyle, coverage_mask, masked_layer, paint_scene
+from .labels import Box, Item, place
+from .survey_view import HALO, SceneStyle, coverage_mask, masked_layer, paint_scene
 from .viewport import Viewport
 
 
@@ -130,6 +133,9 @@ def paint_walk_points(
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     p.setPen(QPen(style.ink, 1.5 * ms))
     p.setBrush(style.ink)
+    for pt in (*cmp.before.points, *cmp.after.points):  # labels keep clear of every point
+        sx, sy = vp.to_screen(pt.x, pt.y)
+        style.avoid.append(QRectF(sx - 7.5 * ms, sy - 7.5 * ms, 15 * ms, 15 * ms))
     for pt in cmp.before.points:
         sx, sy = vp.to_screen(pt.x, pt.y)
         p.drawRect(QRectF(sx - 3 * ms, sy - 3 * ms, 6 * ms, 6 * ms))
@@ -148,9 +154,19 @@ def _diamond(c: QPointF, r: float) -> QPolygonF:
 
 
 def mark_label(pos: sa.ApPosition) -> str:
+    """Everything the label says, for the readout and tooltip."""
     if not pos.is_estimate:
         return f"AP {pos.number} (placed by hand)"
     return f"AP {pos.number} estimate" + (" (low)" if pos.low else "")
+
+
+def mark_short(pos: sa.ApPosition) -> str:
+    """What is written beside the diamond (screen, PNG and PDF alike): the number, '(low)' for
+    a low-confidence estimate and '(hand)' for a position placed by hand. The key explains
+    them; the readout has the long form."""
+    if not pos.is_estimate:
+        return f"AP {pos.number} (hand)"
+    return f"AP {pos.number}" + (" (low)" if pos.low else "")
 
 
 def paint_ap_marks(
@@ -169,7 +185,8 @@ def paint_ap_marks(
     font.setPixelSize(max(round(11 * ms), 6))
     font.setBold(True)
     p.setFont(font)
-    for m in marks:
+    boxes = mark_label_boxes(vp, marks, ms, font, size, style.avoid)
+    for m, box in zip(marks, boxes, strict=True):
         sx, sy = vp.to_screen(m.x, m.y)
         c, r = QPointF(sx, sy), 8 * ms
         if m.is_estimate:
@@ -186,19 +203,39 @@ def paint_ap_marks(
             p.setPen(QPen(style.paper, 1.5 * ms))
             p.drawLine(QPointF(sx - 0.45 * r, sy), QPointF(sx + 0.45 * r, sy))
             p.drawLine(QPointF(sx, sy - 0.45 * r), QPointF(sx, sy + 0.45 * r))
-        text = mark_label(m)
-        at = QPointF(sx + r + 3 * ms, sy + 4 * ms)
-        if size is not None:
-            width = QFontMetrics(p.font()).horizontalAdvance(text)
-            if at.x() + width > size.width():  # no room on the right: put the label on the left
-                at = QPointF(sx - r - 3 * ms - width, at.y())
-        halo = 1.2 * ms
+        text = mark_short(m)
+        at = QPointF(box.x + HALO * ms, box.y + QFontMetrics(font).ascent())
+        halo = HALO * ms
         p.setPen(style.paper)
         for dx, dy in ((-halo, 0), (halo, 0), (0, -halo), (0, halo)):
             p.drawText(at + QPointF(dx, dy), text)
         p.setPen(style.ink)
         p.drawText(at, text)
     p.restore()
+
+
+def mark_label_boxes(
+    vp: Viewport,
+    marks: list[sa.ApPosition],
+    ms: float,
+    font: QFont,
+    size: QSize | None,
+    avoid: list[QRectF] | None = None,
+) -> list[Box]:
+    """The box of each AP label: beside its diamond, clear of the other diamonds and labels
+    and of `avoid` (screen rectangles: measured points, the scale bar)."""
+    fm = QFontMetrics(font)
+    halo = HALO * ms
+    items, fixed = [], [Box(r.x(), r.y(), r.width(), r.height()) for r in (avoid or [])]
+    for m in marks:
+        sx, sy = vp.to_screen(m.x, m.y)
+        text = mark_short(m)
+        items.append(Item(sx, sy, 8 * ms, fm.horizontalAdvance(text) + 2 * halo, fm.height()))
+        fixed.append(Box(sx - 9 * ms, sy - 9 * ms, 18 * ms, 18 * ms))
+    bounds = (
+        Box(0, 0, size.width(), size.height()) if size is not None else Box(-1e9, -1e9, 2e9, 2e9)
+    )
+    return place(items, bounds, fixed, gap=3 * ms)
 
 
 def ap_over(marks: list[sa.ApPosition]):
@@ -259,7 +296,7 @@ def paint_diff_legend(
     p.drawText(QPointF(kx + 30, ky + fm.ascent()), "Not comparable: one walk only")
     ky += fm.height() + 4
     sw = QRectF(kx, ky, 22, 14)
-    p.fillRect(sw, style.paper)
+    p.fillRect(sw, style.surface)  # unpainted: nothing on it, so it is the legend's own ground
     p.setPen(QPen(style.muted, 1, Qt.PenStyle.DashLine))
     p.drawRect(sw)
     p.setPen(style.ink)
@@ -283,7 +320,7 @@ def paint_ap_key(p: QPainter, rect: QRectF, style: SceneStyle) -> None:
     y = rect.bottom() - fm.height() - 3
     x = rect.left() + 8
     cy = y + fm.height() / 2
-    first = "AP estimate (dashed, 'low' = low confidence)"
+    first = "AP n: estimated position (dashed; (low) = low confidence)"
     p.save()
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     pen = QPen(style.ink, 1.5, Qt.PenStyle.DashLine)
@@ -298,7 +335,7 @@ def paint_ap_key(p: QPainter, rect: QRectF, style: SceneStyle) -> None:
     p.setBrush(style.accent)
     p.drawPolygon(_diamond(QPointF(x2 + 7, cy), 6))
     p.setPen(style.ink)
-    p.drawText(QPointF(x2 + 18, y + fm.ascent()), "AP placed by hand")
+    p.drawText(QPointF(x2 + 18, y + fm.ascent()), "AP n (hand): placed by hand")
     p.restore()
 
 

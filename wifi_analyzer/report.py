@@ -753,8 +753,9 @@ def _section_positions(d: _Doc, a: an.Analysis, plan_image: QImage | None, mask:
         "Where each AP probably is, from where it was heard strongest (a weighted centre of "
         "its strongest readings). These are ESTIMATES, not measurements of where an AP is: "
         "one is placed within the walked area even if the AP is outside it. A low-confidence "
-        "estimate is drawn dashed and says why. A position placed by hand (solid diamond) is "
-        "the surveyor's word.",
+        'estimate is drawn dashed, labelled "(low)", and says why. A position placed by hand '
+        '(solid diamond, labelled "(hand)") is the surveyor\'s word. Every other AP label is '
+        "an estimate.",
         8.5,
         color=MUTED,
     )
@@ -803,9 +804,6 @@ def _compare_section(
 def _positions_section(d: _Doc, a: an.Analysis, plan_image: QImage | None, mask: Masker) -> None:
     if a.positions:
         _section_positions(d, a, plan_image, mask)
-
-
-MAX_ERROR_ROWS = 40  # the largest prediction errors listed in the report; the summary has all
 
 
 def _section_prediction(
@@ -894,14 +892,18 @@ def _section_prediction(
             hm.LayerSpec(hm.STRONGEST, level_dbm=s.level_dbm),
             f"PREDICTION, not a measurement. Each cell is {_length(s, cell)} and shows the "
             "model's value at its centre. Walls are lines with their loss written beside "
-            "them; squares are virtual APs. Small rings carry the error (predicted minus "
-            "measured) where a virtual AP is matched to a measured radio.",
+            "them; squares are virtual APs. Where a virtual AP is matched to a measured radio "
+            "each measured point is a mark for its largest error (predicted minus measured), "
+            "keyed under the picture: a triangle up when the prediction is too high, down when "
+            "too low, hollow for 3 to 5 dB and filled for 6 dB or more; a grey circle within "
+            "2 dB. A number is printed only where it plainly belongs to one mark; the table "
+            "below lists every error.",
         )
-    _prediction_error_table(d, result, mask, inp)
+    _prediction_error_table(d, result, mask, inp, s)
 
 
 def _prediction_error_table(
-    d: _Doc, result: PredictResult, mask: Masker, inp: pr.PlanInput
+    d: _Doc, result: PredictResult, mask: Masker, inp: pr.PlanInput, s: sm.Survey
 ) -> None:
     walk = result.walk
     d.heading("Prediction against the measured walk", 11)
@@ -927,25 +929,28 @@ def _prediction_error_table(
         rows,
         8,
     )  # fmt: skip
-    shown = sorted(walk.entries, key=lambda e: (-abs(e.error_db), e.point, e.ap))[:MAX_ERROR_ROWS]
     d.para(
-        f"The {len(shown)} largest errors of {len(walk.entries)} are listed (the summary "
-        "above counts all of them). Point numbers are those of the maps above.",
+        f"All {len(walk.entries)} errors are listed, one row per measured point and matched "
+        "virtual AP, with the point's place on the plan (the maps above mark each point by "
+        "its largest error).",
         8,
         color=MUTED,
     )
+    points = result.token[1]
+    ppm = s.scale.px_per_m or 1.0
     d.table(
-        [("Point", 1.0), ("Virtual AP", 3.0), ("Measured", 1.8), ("Predicted", 1.8),
-         ("Error", 1.8)],
+        [("Point", 1.0), ("From top left", 2.6), ("Virtual AP", 2.6), ("Measured", 1.6),
+         ("Predicted", 1.6), ("Error", 1.4)],
         [
             [
                 str(e.point + 1),
+                f"{_length(s, points[e.point].x / ppm)}, {_length(s, points[e.point].y / ppm)}",
                 f"masked ({e.ap + 1})" if mask.on else inp.aps[e.ap].name,
                 f"{e.measured_dbm} dBm",
                 f"{e.predicted_dbm:.0f} dBm",
                 f"{e.error_db:+.1f} dB",
             ]
-            for e in sorted(shown, key=lambda e: (e.point, e.ap))
+            for e in sorted(walk.entries, key=lambda e: (e.point, e.ap))
         ],
         8,
     )  # fmt: skip
