@@ -164,6 +164,7 @@ class DemoSource:
         self._clock = clock
         self._scan_n = 0
         self._tick = 0
+        self._survey_bssid: str | None = None  # the radio the demo laptop is on while surveying
 
     def scan(self) -> parse.ScanResult:
         self._scan_n += 1
@@ -188,6 +189,31 @@ class DemoSource:
         """A scan as if standing at (x_m, y_m) on the demo floor plan (see demo_scan_at)."""
         return demo_scan_at(x_m, y_m, self._clock())
 
+    def connection_at(self, x_m: float, y_m: float) -> ConnectionSample:
+        """The connection as if standing at (x_m, y_m) on the demo plan: it follows the
+        strongest radio of the demo network only when that is far stronger (see _demo_active),
+        so the demo laptop sometimes stays on a weaker AP."""
+        now = self._clock()
+        recs = demo_scan_at(x_m, y_m, now).records
+        mine = {r.bssid: r for r in recs if r.ssid == _DEMO_SSID}
+        best = max(mine.values(), key=lambda r: (r.rssi_dbm, r.bssid), default=None)
+        cur = mine.get(self._survey_bssid or "")
+        if best is not None and (cur is None or best.rssi_dbm - cur.rssi_dbm >= _DEMO_ROAM_GAP_DB):
+            cur, self._survey_bssid = best, best.bssid
+        if cur is None:
+            return ConnectionSample(time=now, connected=False, note="Demo: out of range")
+        return ConnectionSample(
+            time=now,
+            connected=True,
+            ssid=cur.ssid,
+            bssid=cur.bssid,
+            rssi_dbm=cur.rssi_dbm,
+            quality=max(0, min(100, 2 * (cur.rssi_dbm + 100))),
+            channel=cur.channel,
+            rx_kbps=866_000,
+            tx_kbps=720_000,
+        )
+
     def connection(self) -> ConnectionSample:
         n = self._tick
         self._tick += 1
@@ -209,6 +235,20 @@ class DemoSource:
             rx_kbps=866000 - 3000 * (n % 7),
             tx_kbps=720000 - 2000 * (n % 5),
         )
+
+
+DEMO_CONNECT_S = 0.02  # how long a simulated connect takes, so the demo shows progress
+
+
+class _DemoConnection:
+    def close(self) -> None:
+        pass
+
+
+def demo_connector(_address: tuple[str, int], _timeout: float) -> _DemoConnection:
+    """The demo's stand-in for socket.create_connection: no network is ever touched."""
+    time.sleep(DEMO_CONNECT_S)
+    return _DemoConnection()
 
 
 # ------------------------------------------------------------------ demo survey (synthetic)
@@ -311,6 +351,51 @@ def demo_scan_at(
     return parse.ScanResult(res.records, "Demo data (synthetic)", res.truncated)
 
 
+_DEMO_SSID = "Corp-Staff"  # the network the demo laptop is connected to
+_DEMO_ROAM_GAP_DB = 14  # the demo laptop only roams when another radio is this much stronger,
+# so between 10 and 14 dB it "stays on a weaker AP" (all of this is made up)
+_DEMO_SERVER_M = (15.0, 3.0)  # where the synthetic test server "is" on the plan
+
+
+def _demo_link(at: float, r: sm.Reading | None) -> sm.Link:
+    if r is None:
+        return sm.Link(at, False)
+    return sm.Link(
+        at, True, r.ssid, r.bssid, r.rssi_dbm, False, 866_000 - 3_000 * (-r.rssi_dbm % 7),
+        720_000 - 2_000 * (-r.rssi_dbm % 5),
+    )  # fmt: skip
+
+
+def _demo_active(
+    n: int, xm: float, ym: float, readings: tuple[sm.Reading, ...], at: float, current: list[str]
+) -> sm.Active:
+    """Synthetic connection and latency for walk point `n`. `current` holds the BSSID the demo
+    laptop is on (a one-item list, so the walk can carry it from point to point)."""
+    mine = {r.bssid: r for r in readings if r.ssid == _DEMO_SSID}
+    best = max(mine.values(), key=lambda r: (r.rssi_dbm, r.bssid), default=None)
+    now = mine.get(current[0]) if current else None
+    if best is not None and (now is None or best.rssi_dbm - now.rssi_dbm >= _DEMO_ROAM_GAP_DB):
+        current[:] = [best.bssid]
+        now = best
+    if now is None or n % 17 == 5:
+        link = sm.Link(at, False)
+        return sm.Active(link, link)
+    start = _demo_link(at, now)
+    if n % 23 == 9:  # the connection drops during this point
+        return sm.Active(start, sm.Link(at + 4, False))
+    if n % 19 == 11 and best is not None and best.bssid != now.bssid:  # roams during this point
+        current[:] = [best.bssid]
+        return sm.Active(start, _demo_link(at + 4, best))
+    dist = math.hypot(xm - _DEMO_SERVER_M[0], ym - _DEMO_SERVER_M[1])
+    median = round(8.0 + 2.5 * dist + 6.0 * _wall_crossings(_DEMO_SERVER_M[0], xm), 1)
+    latency = sm.Latency(5, 0, median, round(median * 1.6, 1))
+    if n % 29 == 3:
+        latency = sm.Latency(5, 5, None, None)
+    elif n % 13 == 4:
+        latency = sm.Latency(5, 2, median, round(median * 2.4, 1))
+    return sm.Active(start, _demo_link(at + 4, now), latency)
+
+
 def _walk(
     aps: list[tuple[bytes, int, int, int, float, float]],
     epoch: float,
@@ -321,6 +406,7 @@ def _walk(
     """A serpentine walk of the demo plan (3 m between points), then `extra` points."""
     points: list[sm.Point] = []
     n = 0
+    current: list[str] = []
 
     def measure(xm: float, ym: float) -> None:
         nonlocal n
@@ -334,6 +420,7 @@ def _walk(
                 got.readings,
                 got.ignored_old,
                 got.age_unknown,
+                _demo_active(n, xm, ym, got.readings, epoch + 10 * n, current),
             )
         )
         n += 1

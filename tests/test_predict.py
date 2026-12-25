@@ -526,11 +526,13 @@ class FileTests(unittest.TestCase):
         self.assertFalse(again.dirty)
 
     def test_the_schema_is_bumped_and_older_files_open(self):
-        self.assertEqual(survey_file.SCHEMA, 4)
+        self.assertEqual(survey_file.SCHEMA, 5)
         doc = doc_of(self.planned())
-        self.assertEqual(doc["schema"], 4)
+        self.assertEqual(doc["schema"], 5)
         for old in (1, 2, 3):
             d = {k: v for k, v in doc_of(syn.demo_survey()).items()}
+            d.pop("sticky_gap_db", None)  # the active fields came with schema 5
+            d["points"] = [{k: v for k, v in p.items() if k != "active"} for p in d["points"]]
             for key in ("walls", "virtual_aps", "wall_losses", "exponent_n"):
                 d.pop(key, None)
             if old < 3:
@@ -554,7 +556,7 @@ class FileTests(unittest.TestCase):
 
     def test_a_newer_schema_is_refused(self):
         d = doc_of(syn.demo_survey())
-        d["schema"] = 5
+        d["schema"] = survey_file.SCHEMA + 1
         with self.assertRaises(survey_file.SurveyFileError):
             survey_file.loads(json.dumps(d))
 

@@ -93,6 +93,13 @@ MIN_EXPONENT, MAX_EXPONENT = 15.0, 40.0
 DEFAULT_EIRP_DBM = 20.0  # project choice; editable
 MIN_EIRP_DBM, MAX_EIRP_DBM = 0.0, 40.0
 PLAN_UNDO_LIMIT = 500  # planning edits remembered for undo
+
+# Active survey (0.8.0). What the laptop was actually connected to, how fast a server answered,
+# and where it stayed on a weak AP. Every number is this project's own choice, not a standard.
+STICKY_DEFAULT_GAP_DB = 10.0  # the strongest radio of the same SSID must beat the connected
+MIN_STICKY_GAP_DB, MAX_STICKY_GAP_DB = 1.0, 40.0  # one by at least this many dB to be flagged
+MAX_LATENCY_ATTEMPTS = 20
+MAX_LATENCY_MS = 600_000.0
 _BSSID_RE = re.compile(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}")
 
 
@@ -228,6 +235,57 @@ class Reading:
 
 
 @dataclass(frozen=True)
+class Link:
+    """What the adapter was connected to at one instant. Not connected is `connected=False`
+    with nothing else filled in: it is never a signal value."""
+
+    time: float  # epoch seconds
+    connected: bool
+    ssid: str = ""
+    bssid: str | None = None
+    rssi_dbm: int | None = None
+    rssi_estimated: bool = False  # derived from the link quality, not reported by Windows
+    rx_kbps: int | None = None  # the unit of the Windows value is UNVERIFIED (assumed kbps)
+    tx_kbps: int | None = None
+
+
+@dataclass(frozen=True)
+class Latency:
+    """The result of a few TCP connects to a server. The server's name and port are never kept."""
+
+    attempts: int
+    failed: int
+    median_ms: float | None  # None: every attempt failed
+    worst_ms: float | None
+
+
+@dataclass(frozen=True)
+class Active:
+    """The active measurements of one point: the connection just before the scan and just
+    after everything finished (only these two instants are known), and the optional latency."""
+
+    start: Link
+    end: Link
+    latency: Latency | None = None
+
+    @property
+    def dropped(self) -> bool:
+        """The connection went away or came up between the two instants."""
+        return self.start.connected != self.end.connected
+
+    @property
+    def roamed(self) -> bool:
+        """Connected at both instants, but to a different AP or network."""
+        a, b = self.start, self.end
+        return a.connected and b.connected and (a.bssid != b.bssid or a.ssid != b.ssid)
+
+    @property
+    def connected(self) -> bool:
+        """Connected at both instants (the only case with a connected signal to speak of)."""
+        return self.start.connected and self.end.connected
+
+
+@dataclass(frozen=True)
 class Point:
     x: float  # floor-plan pixels
     y: float
@@ -235,6 +293,7 @@ class Point:
     readings: tuple[Reading, ...]
     ignored_old: int = 0  # entries dropped because they predate the scan
     age_unknown: int = 0  # entries kept whose age Windows did not give
+    active: Active | None = None  # None: no active measurement (an older file, or it failed)
 
 
 @dataclass(frozen=True)
@@ -298,6 +357,7 @@ class Survey:
     virtual_aps: list[VirtualAp] = field(default_factory=list)
     wall_losses: dict[str, float] = field(default_factory=lambda: dict(DEFAULT_WALL_LOSS_DB))
     exponent_n: float = PREDICT_N_DEFAULT
+    sticky_gap_db: float = STICKY_DEFAULT_GAP_DB  # editable; see survey_active
     _plan_undo: list[tuple] = field(default_factory=list, compare=False, repr=False)
 
     def add_point(self, point: Point) -> None:
@@ -341,6 +401,20 @@ class Survey:
     def set_requirement(self, requirement: Requirement) -> None:
         if requirement != self.requirement:
             self.requirement = requirement
+            self.dirty = True
+
+    def set_sticky_gap(self, gap_db: float) -> None:
+        if (
+            isinstance(gap_db, bool)
+            or not isinstance(gap_db, int | float)
+            or not math.isfinite(gap_db)
+            or not MIN_STICKY_GAP_DB <= gap_db <= MAX_STICKY_GAP_DB
+        ):
+            raise ValueError(
+                f"the gap must be from {MIN_STICKY_GAP_DB:g} to {MAX_STICKY_GAP_DB:g} dB"
+            )
+        if float(gap_db) != self.sticky_gap_db:
+            self.sticky_gap_db = float(gap_db)
             self.dirty = True
 
     def set_ap_names(self, names: dict[str, str]) -> None:

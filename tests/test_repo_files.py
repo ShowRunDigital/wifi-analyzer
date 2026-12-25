@@ -20,7 +20,7 @@ def step_block(workflow: str, name: str) -> str:
 
 class RepoFilesTests(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(wifi_analyzer.__version__, "0.6.0")
+        self.assertEqual(wifi_analyzer.__version__, "0.8.0")
 
     def test_survey_files_are_git_ignored_and_the_readme_warns(self):
         lines = (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()

@@ -628,8 +628,10 @@ class FileTests(PlanCase):
 
     def test_an_older_file_opens_with_no_planning(self):
         doc = survey_file.survey_to_doc(syn.demo_survey())
-        for key in ("walls", "virtual_aps", "wall_losses", "exponent_n"):
+        for key in ("walls", "virtual_aps", "wall_losses", "exponent_n", "sticky_gap_db"):
             del doc[key]
+        for p in doc["points"]:
+            p.pop("active", None)  # the active fields came with schema 5
         doc["schema"] = 3
         path = self.dir / "old.wfsurvey"
         path.write_text(json.dumps(doc), encoding="utf-8")

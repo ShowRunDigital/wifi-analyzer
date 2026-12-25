@@ -68,6 +68,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import __version__, chart, export, parse, theme
+from . import heatmap as hm
 from . import synthetic as syn
 from .graphs import ChannelGraph, SignalGraph
 from .monitor import MIN_SCAN_INTERVAL_S, ConnectionSample, History
@@ -83,7 +84,13 @@ APP_USER_MODEL_ID = "ShowRunDigital.WiFiAnalyzer"  # no spaces; groups the taskb
 ICON_PATH = Path(__file__).resolve().parent / "assets" / "app.ico"
 TAB_NAMES = ("networks", "channels", "connection", "survey")
 # pictures --screenshots writes besides one per tab (each in light and dark)
-EXTRA_SHOTS = ("survey-results", "survey-compare", "survey-plan")
+EXTRA_SHOTS = (
+    "survey-results",
+    "survey-compare",
+    "survey-plan",
+    "survey-active",
+    "survey-active-results",
+)
 DEMO_MEASURE_S = 1.0  # how long a demo measurement takes, so the progress shows
 _NO_PARENT = QModelIndex()  # default argument for model methods
 GRID = 8  # spacing unit in px; every margin and gap is a multiple of it
@@ -553,6 +560,8 @@ class MainWindow(QMainWindow):
             self._survey_scan,
             survey=syn.demo_survey() if self.demo else None,
             demo_other=syn.demo_survey_after if self.demo else None,
+            conn_fn=self._survey_conn,
+            latency_connector=syn.demo_connector if self.demo else None,
         )
         self.tabs.addTab(self.survey_tab, "Survey")
         body.addWidget(self.tabs, 1)
@@ -699,6 +708,11 @@ class MainWindow(QMainWindow):
             time.sleep(DEMO_MEASURE_S)
             return at(x_m, y_m)
         return self.source.scan()
+
+    def _survey_conn(self, x_m: float, y_m: float) -> ConnectionSample:
+        """The connection for the Survey tab, read on its worker thread."""
+        at = getattr(self.source, "connection_at", None)  # the demo source knows where you stand
+        return at(x_m, y_m) if at is not None else self.source.connection()
 
     def set_band(self, band: str) -> None:
         self.band_buttons[band].setChecked(True)
@@ -1000,6 +1014,52 @@ def _grab_results(win: MainWindow, app: QApplication, path: Path) -> bool:
         tab.show_map()
 
 
+def _grab_active(win: MainWindow, app: QApplication, path: Path) -> bool:
+    """Screenshot of the Survey tab on the weaker-AP layer of the demo walk."""
+    tab = win.survey_tab
+    win.tabs.setCurrentIndex(TAB_NAMES.index("survey"))
+    tab.show_map()
+    tab.set_layer(hm.STICKY)
+    try:
+        end = time.monotonic() + RESULTS_WAIT_S
+        while tab.view.working and time.monotonic() < end:
+            app.processEvents()
+            tab.view.poll()
+            time.sleep(0.01)
+        app.processEvents()
+        if tab.view.grid is None or not win.grab().save(str(path), "PNG"):
+            sys.stderr.write(f"Could not write {path}\n")
+            return False
+        return True
+    finally:
+        tab.set_layer(hm.STRONGEST)
+
+
+def _grab_active_results(win: MainWindow, app: QApplication, path: Path) -> bool:
+    """Screenshot of the Results page on its Active tests tab (apart from the requirements)."""
+    tab = win.survey_tab
+    win.tabs.setCurrentIndex(TAB_NAMES.index("survey"))
+    tab.show_results()
+    end = time.monotonic() + RESULTS_WAIT_S
+    while tab.results.busy and time.monotonic() < end:
+        app.processEvents()
+        tab.results.poll()
+        time.sleep(0.01)
+    try:
+        if tab.results.busy or tab.results.analysis is None:
+            sys.stderr.write("The results did not finish for the screenshot.\n")
+            return False
+        tab.results.tabs.setCurrentWidget(tab.results.active)
+        app.processEvents()
+        if not win.grab().save(str(path), "PNG"):
+            sys.stderr.write(f"Could not write {path}\n")
+            return False
+        return True
+    finally:
+        tab.results.tabs.setCurrentIndex(0)
+        tab.show_map()
+
+
 def _grab_compare(win: MainWindow, app: QApplication, path: Path) -> bool:
     """Screenshot of the Survey tab showing the difference map of the demo walk against a
     second demo walk, once the comparison has been calculated."""
@@ -1098,6 +1158,12 @@ def render_screenshots(outdir: Path | str) -> int:
                 return 1
             path = out / f"survey-plan-{scheme}.png"
             if not _grab_plan(win, app, path):
+                return 1
+            path = out / f"survey-active-{scheme}.png"
+            if not _grab_active(win, app, path):
+                return 1
+            path = out / f"survey-active-results-{scheme}.png"
+            if not _grab_active_results(win, app, path):
                 return 1
         info = f"style: {app.style().name()}\nplatform: {app.platformName()}\n"
         (out / "info.txt").write_text(info, encoding="utf-8")

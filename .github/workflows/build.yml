@@ -113,7 +113,7 @@ jobs:
           $p = Start-Process -FilePath $exe -ArgumentList '--screenshots', $shots -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Screenshots exited with code $($p.ExitCode)" }
           $png = @(Get-ChildItem -LiteralPath $shots -Filter *.png)
-          if ($png.Count -ne 14) { throw "Expected 14 screenshots, found $($png.Count)" }
+          if ($png.Count -ne 18) { throw "Expected 18 screenshots, found $($png.Count)" }
           Get-Content -LiteralPath (Join-Path $shots 'info.txt')
           Copy-Item -LiteralPath $shots -Destination (Join-Path $PWD 'screenshots') -Recurse
 

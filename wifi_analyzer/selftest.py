@@ -20,9 +20,11 @@ from . import (
     parse,
     predict,
     predict_runner,
+    survey_active,
     survey_aps,
     survey_compare,
     survey_file,
+    survey_latency,
 )
 from . import heatmap as hm
 from . import survey_model as sm
@@ -132,6 +134,47 @@ def _check_heatmap() -> None:
     only_first = hm.LayerSpec(hm.AP, key="02:00:00:00:01:01")
     assert hm.point_value(only_first, b) == sm.NOT_HEARD_DBM, "not heard must be a value"
     assert hm.point_value(hm.LayerSpec(hm.SECOND), a) == -70
+
+
+def _check_active() -> str:
+    """Latency against a stub connector (no network), the weaker-AP rule, and the file."""
+
+    class Conn:
+        def close(self) -> None:
+            pass
+
+    ticks = iter([0.0, 0.01, 1.0, 1.03, 2.0, 2.02])
+    calls: list[object] = []
+
+    def connect(address: tuple[str, int], timeout: float) -> Conn:
+        calls.append((address, timeout))
+        return Conn()
+
+    target = survey_latency.parse_target("host.example", 443)
+    lat = survey_latency.run_latency(
+        target, connector=connect, clock=lambda: next(ticks), attempts=3
+    )
+    assert (lat.attempts, lat.failed) == (3, 0) and len(calls) == 3, lat
+    assert lat.median_ms is not None and abs(lat.median_ms - 20.0) < 1e-6, lat
+    assert "host.example" not in repr(target) and "443" not in repr(target)
+
+    def rd(last: int, rssi: int) -> sm.Reading:
+        return sm.Reading(f"02:00:00:00:00:{last:02x}", "Corp", rssi, 36, "5 GHz")
+
+    link = sm.Link(1.0, True, "Corp", "02:00:00:00:00:01", -75)
+    weak = sm.Point(0.0, 0.0, 1.0, (rd(1, -75), rd(2, -60)), active=sm.Active(link, link, lat))
+    assert survey_active.sticky_at(weak, 10.0).state == survey_active.FLAGGED
+    unheard = sm.Point(0.0, 0.0, 1.0, (rd(2, -60),), active=sm.Active(link, link))
+    assert survey_active.sticky_at(unheard, 10.0).state == survey_active.UNCERTAIN, "no guessing"
+    assert math.isnan(hm.point_value(hm.LayerSpec(hm.STICKY), unheard)), "unmeasured is not 0"
+
+    survey = syn.demo_survey()
+    assert any(p.active and p.active.latency for p in survey.points)
+    text = survey_file.dumps(survey)
+    assert "host.example" not in text and survey_file.loads(text) == survey
+    out = survey_active.summarize(survey)
+    assert out.sticky and out.latency_points, "the demo walk shows the active results"
+    return f"{len(out.sticky)} demo points flagged"
 
 
 def _check_survey_file() -> None:
@@ -325,6 +368,7 @@ CHECKS: list[tuple[str, Callable[[], str | None]]] = [
     ("roam, disconnect and reconnect detection", _check_monitor),
     ("demo data", _check_demo),
     ("heatmap interpolation, radius and not-heard values", _check_heatmap),
+    ("active survey: latency stub, weaker-AP rule, file", _check_active),
     ("survey file save, open and refusal of corrupt files", _check_survey_file),
     ("requirements, findings and names file", _check_requirements),
     ("walk comparison and AP positions", _check_compare),

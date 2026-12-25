@@ -26,6 +26,13 @@ value at its centre, whatever the plan size, scale or radius: a cell holding a p
 failing point shows the failing one. "Worse" is per layer (worse()): a lower dBm, fewer APs at
 or above the level, or more co-channel overlap. The picture is drawn cell by cell without
 smoothing (survey_view), so a cell's colour is never blended with a neighbour's.
+
+Active layers (0.8.0): the connected signal, the latency and the "stayed on a weaker AP" gap
+come from what the laptop was connected to while it measured, not from what it heard. A point
+with no such data (an older file, not connected, a connection that changed, no latency test)
+has NO value on these layers, not a stand-in: it is left out of the map, so the map is blank
+there rather than invented. "Worse" is per layer here too: a weaker connection, a slower
+server, a bigger gap.
 """
 
 from __future__ import annotations
@@ -35,6 +42,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from . import survey_active
 from .survey_model import NOT_HEARD_DBM, Point, Reading
 
 STRONGEST = "strongest"
@@ -43,6 +51,16 @@ AP = "ap"
 SECOND = "second"
 AP_COUNT = "count"
 OVERLAP = "overlap"
+CONNECTED = "connected"
+LATENCY = "latency"
+STICKY = "sticky"
+
+# What a latency test where every connect failed is worth on the latency layer: a stand-in
+# for "slower than any answer", so the place is never shown better than it measured. It is
+# only a stand-in; the screens say "no connect succeeded". Project choice.
+LATENCY_FAILED_MS = 5000.0
+# Latency colour bands in ms (project choice, not a standard): below 20, 20-49, 50-149, 150+.
+LATENCY_EDGES = (20.0, 50.0, 150.0)
 
 MAX_CELLS = 12_000
 FADE_FRACTION = 0.25  # the painted edge fades over the last quarter of the radius
@@ -81,8 +99,14 @@ LAYERS: dict[str, LayerInfo] = {
         LayerInfo(SECOND, "Second-strongest AP", "dBm", True),
         LayerInfo(AP_COUNT, "Number of APs at or above the level", "APs", False),
         LayerInfo(OVERLAP, "Co-channel overlap", "APs", False),
+        LayerInfo(CONNECTED, "Connected signal (active)", "dBm", True),
+        LayerInfo(LATENCY, "Latency to the test server (active)", "ms", False),
+        LayerInfo(STICKY, "Stayed on a weaker AP (active)", "dB", False),
     )
 }
+ACTIVE_KINDS = (CONNECTED, LATENCY, STICKY)
+# Layers where "not heard" is a real value (NOT_HEARD_DBM): every passive dBm layer.
+NOT_HEARD_KINDS = (STRONGEST, NETWORK, AP, SECOND)
 
 
 @dataclass(frozen=True)
@@ -90,6 +114,7 @@ class LayerSpec:
     kind: str
     key: str = ""  # the SSID or BSSID for NETWORK and AP
     level_dbm: int = -67
+    gap_db: float = 10.0  # the STICKY threshold (the survey's own, editable)
 
 
 AP_NAME_OVERRIDES: dict[str, str] = {}  # BSSID -> AP name; wins over the heuristic in ap_key
@@ -149,8 +174,33 @@ def heard(spec: LayerSpec, point: Point) -> bool:
     return True  # counts are always real numbers, zero included
 
 
+def has_value(spec: LayerSpec, point: Point) -> bool:
+    """False where an active layer has nothing measured at the point (see the module note).
+    A passive layer always has a value."""
+    return not math.isnan(point_value(spec, point))
+
+
+def _active_value(spec: LayerSpec, point: Point) -> float:
+    """The value of an active layer, or NaN where nothing was measured."""
+    if spec.kind == CONNECTED:
+        dbm = survey_active.connected_dbm(point)
+        return math.nan if dbm is None else float(dbm)
+    if spec.kind == LATENCY:
+        lat = None if point.active is None else point.active.latency
+        if lat is None:
+            return math.nan
+        return LATENCY_FAILED_MS if lat.median_ms is None else float(lat.median_ms)
+    st = survey_active.sticky_at(point, spec.gap_db)
+    if st.gap_db is None:  # not connected, uncertain or not measured: never a number
+        return math.nan
+    return st.gap_db
+
+
 def point_value(spec: LayerSpec, point: Point) -> float:
-    """The layer's value at one point. dBm layers use NOT_HEARD_DBM when nothing matches."""
+    """The layer's value at one point. dBm layers use NOT_HEARD_DBM when nothing matches.
+    Active layers return NaN where nothing was measured (see has_value)."""
+    if spec.kind in ACTIVE_KINDS:
+        return _active_value(spec, point)
     aps = _best_per_ap(point)
     if spec.kind == STRONGEST:
         return float(aps[0].rssi_dbm) if aps else float(NOT_HEARD_DBM)
@@ -181,7 +231,7 @@ def point_value(spec: LayerSpec, point: Point) -> float:
 def higher_is_better(spec: LayerSpec) -> bool:
     """Which way is better on this layer: more co-channel overlap is worse, more of anything
     else (signal, APs at or above the level) is better."""
-    return spec.kind != OVERLAP
+    return spec.kind not in (OVERLAP, LATENCY, STICKY)
 
 
 def worse(spec: LayerSpec, a: float, b: float) -> float:
@@ -191,19 +241,33 @@ def worse(spec: LayerSpec, a: float, b: float) -> float:
 
 def cell_rule(spec: LayerSpec) -> str:
     """How a cell holding several measured points is shown, in words (legend, README)."""
-    worst = {AP_COUNT: "fewest APs", OVERLAP: "most overlap"}.get(spec.kind, "weakest")
+    worst = {
+        AP_COUNT: "fewest APs",
+        OVERLAP: "most overlap",
+        LATENCY: "slowest",
+        STICKY: "largest gap",
+    }.get(spec.kind, "weakest")
     return f"A cell with several measured points shows the {worst} of them"
 
 
 def failing(spec: LayerSpec, value: float) -> bool:
-    """True where a signal layer is below the pass level. Count layers have no pass mark."""
+    """True where a signal layer is below the pass level, or where the weaker-AP gap reaches
+    its threshold. Count and latency layers have no pass mark."""
+    if spec.kind == STICKY:
+        return value >= spec.gap_db
     return LAYERS[spec.kind].signal and value < spec.level_dbm
 
 
 def format_value(spec: LayerSpec, value: float | None) -> str:
     if value is None:
+        if spec.kind in ACTIVE_KINDS:
+            return "no active measurement nearby"
         return "no measurement nearby"
     info = LAYERS[spec.kind]
+    if spec.kind in ACTIVE_KINDS:
+        if spec.kind == LATENCY and value >= LATENCY_FAILED_MS:
+            return "no connect succeeded"
+        return f"{value:.0f} {info.unit}"
     if info.signal:
         return "not heard" if value <= NOT_HEARD_DBM else f"{value:.0f} dBm"
     return f"{value:.1f} {info.unit}"
@@ -218,6 +282,10 @@ def legend(spec: LayerSpec) -> tuple[float, float, str]:
 
 def band_edges(spec: LayerSpec) -> list[float]:
     """The N_BANDS - 1 values that split the bands (a value on an edge is in the upper band)."""
+    if spec.kind == LATENCY:
+        return list(LATENCY_EDGES)
+    if spec.kind == STICKY:
+        return [spec.gap_db / 2, spec.gap_db, spec.gap_db * 2]
     if LAYERS[spec.kind].signal:
         lv = float(spec.level_dbm)
         return [lv - 10, lv, lv + 10]
@@ -230,6 +298,16 @@ def band_index(spec: LayerSpec, value: float) -> int:
 
 def band_labels(spec: LayerSpec) -> list[str]:
     e = band_edges(spec)
+    if spec.kind in (LATENCY, STICKY):
+        unit = LAYERS[spec.kind].unit
+        i = [f"{x:g}" for x in e]
+        last = f"{i[2]} {unit} or more" + (" (or none)" if spec.kind == LATENCY else "")
+        return [
+            f"below {i[0]} {unit}",
+            f"{i[0]} to under {i[1]}",
+            f"{i[1]} to under {i[2]}",
+            last,
+        ]
     if LAYERS[spec.kind].signal:
         i = [round(x) for x in e]
         return [
@@ -242,7 +320,10 @@ def band_labels(spec: LayerSpec) -> list[str]:
 
 
 def band_failing(spec: LayerSpec, band: int) -> bool:
-    """Bands below the pass level (signal layers only): the first two."""
+    """Bands below the pass level (signal layers only): the first two. On the weaker-AP layer
+    the bands at or above the threshold (the last two) are the hatched ones."""
+    if spec.kind == STICKY:
+        return band >= 2
     return LAYERS[spec.kind].signal and band < 2
 
 
@@ -348,7 +429,9 @@ def compute_grid(
     radius_px = radius_m * px_per_m
     cell = max(1, math.ceil(math.sqrt(plan_w * plan_h / max_cells)))
     cols, rows = math.ceil(plan_w / cell), math.ceil(plan_h / cell)
-    samples = [(p.x, p.y, point_value(spec, p)) for p in points]
+    samples = [
+        (p.x, p.y, v) for p in points if not math.isnan(v := point_value(spec, p))
+    ]  # an active layer leaves out the points where nothing was measured
 
     # Bucket the samples in squares of one radius; a cell only needs its 3 x 3 neighbourhood.
     buckets: dict[tuple[int, int], list[tuple[float, float, float]]] = {}
