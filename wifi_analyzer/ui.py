@@ -78,12 +78,14 @@ from .parse import ScanResult
 from .shell import (
     GRID,
     PAGES,
+    BrandMark,
     DetailPanel,
     Rule,
     SideMenu,
     SummaryCards,
     Surface,
     TokenLabel,
+    display_name,
     make_chip,
 )
 from .shell import label as _label
@@ -134,10 +136,10 @@ class Column:
 
 
 COLUMNS: list[Column] = [
-    Column("ssid", "Network", NAME_MIN_WIDTH, lambda r: r.ssid.lower(), lambda r: r.ssid),
     Column(
-        "rssi", "Signal (dBm)", 20 * GRID, lambda r: r.rssi_dbm, lambda r: str(r.rssi_dbm), True
+        "ssid", "Network", NAME_MIN_WIDTH, lambda r: r.ssid.lower(), lambda r: display_name(r.ssid)
     ),
+    Column("rssi", "Signal (dBm)", 20 * GRID, lambda r: r.rssi_dbm, lambda r: _s(r.rssi_dbm), True),
     Column("channel", "Ch", 6 * GRID, lambda r: r.channel, lambda r: _s(r.channel), True),
     Column("band", "Band", 8 * GRID, lambda r: r.band, lambda r: r.band),
     Column(
@@ -230,7 +232,7 @@ class NetworkModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.TextAlignmentRole and col.numeric:
             return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         if role == Qt.ItemDataRole.ToolTipRole and col.id == "ssid":
-            return theme.tooltip_text(f"{rec.ssid}\n{rec.bssid}")
+            return theme.tooltip_text(f"{display_name(rec.ssid)}\n{rec.bssid}")
         return None
 
     def _shown(self) -> list[parse.BssRecord]:
@@ -331,7 +333,9 @@ class NetworkDelegate(QStyledItemDelegate):
         tail_w = fm_tail.horizontalAdvance(tail)
         fm_bold = QFontMetrics(bold)
         room = int(area.width())
-        name = fm_bold.elidedText(rec.ssid, Qt.TextElideMode.ElideRight, max(room - tail_w - 6, 24))
+        name = fm_bold.elidedText(
+            display_name(rec.ssid), Qt.TextElideMode.ElideRight, max(room - tail_w - 6, 24)
+        )
         painter.setFont(bold)
         painter.setPen(t.color("text"))
         mid = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
@@ -673,6 +677,12 @@ class MainWindow(QMainWindow):
         self.header_layout = row
         row.setContentsMargins(3 * GRID, 2 * GRID, 3 * GRID, 2 * GRID)
         row.setSpacing(2 * GRID)
+        self.header_brand = BrandMark(28)  # shown with the icons when the side menu is hidden
+        self.header_brand.hide()
+        row.addWidget(self.header_brand)
+        self.nav_row = QHBoxLayout()
+        self.nav_row.setSpacing(GRID // 2)
+        row.addLayout(self.nav_row)
         self.page_title = TokenLabel("Networks", "text", 1.6, True)
         self.page_title.setAccessibleName("Page title")
         row.addWidget(self.page_title)
@@ -698,7 +708,8 @@ class MainWindow(QMainWindow):
 
     def _set_compact(self, compact: bool) -> None:
         """Narrow window: the menu becomes an icon rail and the side margins shrink."""
-        self.menu.set_compact(compact)
+        self.menu.set_compact(compact, self.nav_row)
+        self.header_brand.setVisible(compact)
         side = 2 * GRID if compact else 3 * GRID
         self.body_layout.setContentsMargins(side, 2 * GRID, side, 2 * GRID)
         self.header_layout.setContentsMargins(side, 2 * GRID, side, 2 * GRID)

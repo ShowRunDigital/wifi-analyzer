@@ -11,11 +11,12 @@ from dataclasses import replace
 from unittest import mock
 
 from PySide6.QtCore import QEvent, QSize, Qt
-from PySide6.QtGui import QColor, QFocusEvent, QImage, QPainter, QShortcut
+from PySide6.QtGui import QColor, QFocusEvent, QFontMetrics, QImage, QPainter, QShortcut
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QAbstractButton,
     QCheckBox,
+    QLabel,
     QLineEdit,
     QPushButton,
     QScrollArea,
@@ -23,10 +24,12 @@ from PySide6.QtWidgets import (
 )
 
 from qt_env import ensure_app
+from wifi_analyzer import heatmap as hm
 from wifi_analyzer import shell, theme, ui
 from wifi_analyzer import synthetic as syn
 from wifi_analyzer.monitor import ConnectionSample
 from wifi_analyzer.parse import ScanResult
+from wifi_analyzer.survey_view import LegendWidget
 
 APP = ensure_app()
 
@@ -316,17 +319,41 @@ class MenuTests(WindowCase):
         self.assertEqual(on.pixelColor(6, 20).name().lower(), theme.LIGHT.nav_active.lower())
         self.assertNotEqual(off.pixelColor(6, 20).name().lower(), theme.LIGHT.nav_active.lower())
 
-    def test_the_menu_is_a_rail_in_a_narrow_window_and_whole_in_a_wide_one(self):
+    def test_a_narrow_window_moves_the_icons_into_the_header_and_a_wide_one_moves_them_back(self):
         self.win.resize(self.win.minimumSize())
         self.win.show()
         settle()
-        self.assertEqual(self.win.menu.width(), shell.RAIL_WIDTH)
-        self.assertTrue(all(b.accessibleName() for b in self.win.menu.buttons))
-        self.assertTrue(self.win.menu.brand_name.isHidden())
+        self.assertTrue(self.win.menu.isHidden())
+        self.assertEqual(self.win.menu.width() if self.win.menu.isVisible() else 0, 0)
+        header = self.win.header_brand.parentWidget()
+        for btn in self.win.menu.buttons:
+            self.assertIs(btn.parentWidget(), header, "the icons are in the header")
+            self.assertTrue(btn.accessibleName() and btn.toolTip())
+            self.assertTrue(btn.isVisible())
+        self.assertFalse(self.win.header_brand.isHidden())
+        self.win.menu.buttons[3].click()  # still works from the header
+        self.assertEqual(self.win.tabs.currentIndex(), 3)
         self.win.resize(1200, 760)
         settle()
+        self.assertFalse(self.win.menu.isHidden())
         self.assertEqual(self.win.menu.width(), shell.MENU_WIDTH)
-        self.assertFalse(self.win.menu.brand_name.isHidden())
+        for btn in self.win.menu.buttons:
+            self.assertIs(btn.parentWidget(), self.win.menu)
+        self.assertEqual(
+            [self.win.menu.col.indexOf(b) for b in self.win.menu.buttons],
+            sorted(self.win.menu.col.indexOf(b) for b in self.win.menu.buttons),
+            "back in order",
+        )
+        self.assertTrue(self.win.header_brand.isHidden())
+
+    def test_left_and_right_arrows_move_between_the_header_icons(self):
+        self.win.resize(self.win.minimumSize())
+        self.win.show()
+        settle()
+        QTest.keyClick(self.win.menu.buttons[0], Qt.Key.Key_Right)
+        self.assertEqual(self.win.tabs.currentIndex(), 1)
+        QTest.keyClick(self.win.menu.buttons[1], Qt.Key.Key_Left)
+        self.assertEqual(self.win.tabs.currentIndex(), 0)
 
     def test_the_demo_label_and_version_are_in_the_menu(self):
         self.assertFalse(self.win.menu.demo_label.isHidden() and self.win.menu.demo)
@@ -818,6 +845,177 @@ class LayoutAtSmallestSizeTests(WindowCase):
         btn.setFixedWidth(20)
         settle()
         self.assertLess(btn.width(), btn.minimumSizeHint().width())
+
+
+class SurveyWidthTests(WindowCase):
+    """At 960x640 the Survey page has as much width as it had before the shell (928 px)."""
+
+    def test_the_page_is_as_wide_as_the_window_less_the_margins(self):
+        self.win.resize(self.win.minimumSize())
+        self.win.show()
+        self.win.tabs.setCurrentIndex(3)
+        settle()
+        self.assertGreaterEqual(self.win.tabs.width(), 960 - 32)
+
+    def legend_need(self, legend):
+        fm = QFontMetrics(legend.font())
+        spec = legend.view.spec
+        word = "nothing measured there" if spec.kind in hm.ACTIVE_KINDS else "not heard there"
+        text = "Rings are measured points; hollow means " + word
+        return 8 + hm.N_BANDS * 88 + 24 + fm.horizontalAdvance(text)
+
+    def test_the_legend_text_is_not_cut_at_960_by_640(self):
+        self.win.resize(self.win.minimumSize())
+        self.win.show()
+        self.win.tabs.setCurrentIndex(3)
+        settle()
+        legends = self.win.survey_tab.findChildren(LegendWidget)
+        self.assertEqual(len(legends), 1)
+        legend = legends[0]
+        self.assertTrue(legend.isVisible())
+        self.assertGreaterEqual(legend.width(), self.legend_need(legend), "the legend is cut off")
+
+    def test_the_check_bites_when_the_page_is_narrower(self):
+        self.win.resize(self.win.minimumSize())
+        self.win.show()
+        self.win.tabs.setCurrentIndex(3)
+        settle()
+        legend = self.win.survey_tab.findChildren(LegendWidget)[0]
+        self.assertLess(legend.width() - 56, self.legend_need(legend), "56 px less would cut it")
+
+    def test_every_survey_view_keeps_its_main_width_at_960(self):
+        self.win.resize(self.win.minimumSize())
+        self.win.show()
+        self.win.tabs.setCurrentIndex(3)
+        settle()
+        tab = self.win.survey_tab
+        for name in ("controller_tab",):
+            self.win.tabs.setCurrentIndex(4)
+            settle()
+            self.assertGreaterEqual(getattr(self.win, name).width(), 960 - 32)
+        self.win.tabs.setCurrentIndex(3)
+        tab.show_results()
+        settle()
+        self.assertGreaterEqual(tab.results.width(), 960 - 32 - 2)
+
+
+class NameTextTests(WindowCase):
+    def one(self, ssid, rssi=-60):
+        base = demo_records()[0]
+        rec = replace(base, ssid=ssid, rssi_dbm=rssi)
+        self.win._handle(("scan", ScanResult([rec])))
+        self.win._handle(
+            (
+                "conn",
+                ConnectionSample(
+                    time=0.0, connected=True, ssid=ssid, bssid=rec.bssid, rssi_dbm=-50
+                ),
+            )
+        )
+        self.win.table.selectRow(0)
+        return rec
+
+    def test_an_empty_name_reads_the_same_everywhere(self):
+        self.one("")
+        cell = self.win.model.index(0, 0).data(Qt.ItemDataRole.DisplayRole)
+        self.assertEqual(cell, shell.NO_NAME)
+        self.assertEqual(self.win.detail.name.text(), shell.NO_NAME)
+        self.assertEqual(self.win.card.ssid.text(), shell.NO_NAME)
+
+    def test_control_characters_become_visible_marks_on_one_line(self):
+        raw = "A\nB\x1b[31m\tC\u202eD\x7f"
+        rec = self.one(raw)
+        shown = shell.display_name(raw)
+        self.assertNotIn("\n", shown)
+        self.assertTrue(shown.isprintable(), repr(shown))
+        self.assertIn("\u240a", shown)  # the newline picture
+        self.assertIn("<U+202E>", shown)
+        for text in (
+            self.win.model.index(0, 0).data(Qt.ItemDataRole.DisplayRole),
+            self.win.detail.name.text(),
+            self.win.card.ssid.text(),
+        ):
+            self.assertEqual(text, shown)
+        tip = self.win.model.index(0, 0).data(Qt.ItemDataRole.ToolTipRole)
+        self.assertNotIn("\n", tip.replace("<br>", ""))
+        self.assertEqual(self.win.model.rows[0].ssid, raw, "the stored name is unchanged")
+        self.assertEqual(rec.ssid, raw)
+
+    def test_export_keeps_the_original_name(self):
+        raw = "A\nB"
+        self.one(raw)
+        seen = []
+        with (
+            mock.patch.object(self.win, "_save_path", return_value="/path/to/x.csv"),
+            mock.patch.object(ui.export, "scan_to_csv", lambda p, recs: seen.append(list(recs))),
+        ):
+            self.win.on_export_scan()
+        self.assertEqual(seen[0][0].ssid, raw)
+
+    def test_the_display_function_leaves_ordinary_text_alone(self):
+        for text in ("Corp-Staff", "Caf\u00e9 5G", "\u65e5\u672c\u8a9e", "<b>x</b>", "a b"):
+            self.assertEqual(shell.display_name(text), text)
+        self.assertEqual(shell.display_name(None), shell.NO_NAME)
+        self.assertNotEqual(shell.display_name("a\x00b"), "a\x00b")  # the guard bites
+
+    def test_a_long_name_in_the_panel_gets_a_tooltip_with_the_whole_name(self):
+        name = "<b>" + "long network name " * 4
+        self.one(name)
+        label = self.win.detail.name
+        label.resize(120, 24)
+        label.refresh_tip()
+        self.assertNotEqual(label.elided_text(), label.text())
+        self.assertEqual(rendered_text(label.toolTip()), name)
+        label.resize(900, 24)
+        label.refresh_tip()
+        self.assertEqual(label.toolTip(), "", "no tooltip when nothing is cut")
+
+
+def rendered_text(tip):
+    from PySide6.QtGui import QTextDocument
+
+    doc = QTextDocument()
+    doc.setHtml(tip)
+    return doc.toPlainText()
+
+
+class UnknownSignalTests(WindowCase):
+    def feed(self):
+        base = demo_records()
+        recs = [replace(base[0], rssi_dbm=None), replace(base[1], rssi_dbm=-60)]
+        # Straight to the table: parse never makes a record without a signal, and the
+        # controller matching (not part of this page) does not take one.
+        self.win.records = recs
+        self.win.refresh_table()
+        return recs
+
+    def test_an_unknown_signal_is_a_dash_not_none(self):
+        self.feed()
+        self.win.table.sortByColumn(ui.RSSI_COL, Qt.SortOrder.AscendingOrder)
+        self.assertIsNone(self.win.model.rows[-1].rssi_dbm, "unknown sorts last")
+        self.win.table.sortByColumn(ui.RSSI_COL, Qt.SortOrder.DescendingOrder)
+        self.assertIsNone(self.win.model.rows[-1].rssi_dbm)
+        row = len(self.win.model.rows) - 1
+        self.assertEqual(self.win.model.index(row, ui.RSSI_COL).data(), "-")
+        self.win.table.selectRow(row)
+        self.assertEqual(self.win.detail.signal.text(), "-")
+        self.assertEqual(self.win.detail.word.text(), "Unknown")
+        for lb in self.win.findChildren(QLabel):
+            self.assertNotIn("None", lb.text(), lb.text())
+
+    def test_painting_unknown_signals_does_not_crash(self):
+        self.feed()
+        self.win.resize(1200, 760)
+        self.win.show()
+        self.win.table.selectRow(1)
+        settle()
+        self.assertFalse(self.win.table.viewport().grab().isNull())
+        self.assertFalse(self.win.detail.grab().isNull())
+
+    def test_the_summary_card_with_no_signal_shows_dashes(self):
+        self.win._handle(("conn", conn(None)))
+        self.assertEqual(self.win.card.values["signal"].text(), "-")
+        self.assertNotIn("None", self.win.card.notes["signal"].text())
 
 
 class PagesTests(WindowCase):

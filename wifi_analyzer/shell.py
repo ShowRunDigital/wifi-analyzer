@@ -7,6 +7,7 @@ sample; ui.py feeds these widgets.
 
 from __future__ import annotations
 
+import unicodedata
 from collections.abc import Callable
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
@@ -37,7 +38,6 @@ from .monitor import ConnectionSample
 
 GRID = 8  # spacing unit in px; every margin and gap is a multiple of it
 MENU_WIDTH = 26 * GRID  # 208, as in the design
-RAIL_WIDTH = 7 * GRID  # the menu as a column of icons, when the window is narrow
 UNVERIFIED_RATE = "unit unverified, assumed kbps"
 
 # (key, menu text, icon name); the order is the order of the pages
@@ -52,6 +52,33 @@ PAGES: tuple[tuple[str, str, str], ...] = (
 
 def _s(value: object) -> str:
     return "-" if value is None else str(value)
+
+
+NO_NAME = "(no name)"
+
+
+def display_name(ssid: str | None) -> str:
+    """A network name as shown anywhere in the window: one line, nothing invisible.
+
+    A name from the air can hold control characters (a newline, an escape, a right-to-left
+    override). Each is shown as a visible mark (the Unicode control picture for the C0 ones,
+    <U+XXXX> for the rest) so it cannot break a row, hide text or reorder what follows. An empty
+    name is "(no name)". Display only: the stored name, the filter and the CSV keep the original.
+    """
+    if not ssid:
+        return NO_NAME
+    out = []
+    for ch in ssid:
+        code = ord(ch)
+        if code < 0x20:
+            out.append(chr(0x2400 + code))
+        elif code == 0x7F:
+            out.append("\u2421")
+        elif unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp"):
+            out.append(f"<U+{code:04X}>")
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 # ----------------------------------------------------------------------------- icons
@@ -177,6 +204,25 @@ class TokenLabel(QLabel):
             self.token = token
             self.update()
 
+    def setText(self, text: str) -> None:
+        super().setText(text)
+        self.refresh_tip()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.refresh_tip()
+
+    def elided_text(self) -> str:
+        return QFontMetrics(self.font()).elidedText(
+            self.text(), Qt.TextElideMode.ElideRight, self.contentsRect().width()
+        )
+
+    def refresh_tip(self) -> None:
+        """The full text as a tooltip while it is cut with "..." (shown literally)."""
+        tip = theme.tooltip_text(self.text()) if self.elided_text() != self.text() else ""
+        if self.toolTip() != tip:
+            self.setToolTip(tip)
+
     def minimumSizeHint(self) -> QSize:
         return QSize(16, super().minimumSizeHint().height())
 
@@ -186,15 +232,10 @@ class TokenLabel(QLabel):
         p.setFont(self.font())
         p.setPen(t.color(self.token))
         rect = self.contentsRect()
-        shown = QFontMetrics(self.font()).elidedText(
-            self.text(), Qt.TextElideMode.ElideRight, rect.width()
-        )
         flags = int(self.alignment() | Qt.AlignmentFlag.AlignVCenter)
-        p.drawText(rect, flags, shown)
+        p.drawText(rect, flags, self.elided_text())
         p.end()
-        tip = theme.tooltip_text(self.text()) if shown != self.text() else ""
-        if self.toolTip() != tip:
-            self.setToolTip(tip)
+        self.refresh_tip()
 
 
 class Surface(QFrame):
@@ -259,7 +300,8 @@ class NavButton(QAbstractButton):
         self.setToolTip(tip)
         self.setMouseTracking(True)
 
-    compact = False  # icon only (set by the menu when it is a rail)
+    compact = False  # icon only, in the header (set by the menu when the window is narrow)
+    menu: SideMenu | None = None
     ring = False  # the keyboard focus ring is showing
 
     def focusInEvent(self, event: QFocusEvent) -> None:
@@ -278,10 +320,14 @@ class NavButton(QAbstractButton):
         super().focusOutEvent(event)
 
     def sizeHint(self) -> QSize:
-        return QSize((RAIL_WIDTH if self.compact else MENU_WIDTH) - 3 * GRID, 5 * GRID)
+        return (
+            QSize(5 * GRID, 9 * GRID // 2)
+            if self.compact
+            else QSize(MENU_WIDTH - 3 * GRID, 5 * GRID)
+        )
 
     def minimumSizeHint(self) -> QSize:
-        return QSize(5 * GRID if self.compact else 14 * GRID, 5 * GRID)
+        return self.sizeHint() if self.compact else QSize(14 * GRID, 5 * GRID)
 
     def paintEvent(self, _event: object) -> None:
         t = theme.tokens_for(self.palette())
@@ -289,11 +335,13 @@ class NavButton(QAbstractButton):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = QRectF(self.rect())
         on = self.isChecked()
+        # In the header (compact) the entries sit on the card colour, not on the dark menu
+        idle, hover = ("text", "soft") if self.compact else ("nav_text", "nav_hover")
         if on or self.underMouse():
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(t.color("nav_active" if on else "nav_hover"))
+            p.setBrush(t.color("nav_active" if on else hover))
             p.drawRoundedRect(rect, 7, 7)
-        fg = t.color("nav_active_text" if on else "nav_text")
+        fg = t.color("nav_active_text" if on else idle)
         left = rect.center().x() - 8.5 if self.compact else 12
         draw_icon(p, self.icon_name, QRectF(left, rect.center().y() - 8.5, 17, 17), fg)
         font = QFont(self.font())
@@ -308,15 +356,16 @@ class NavButton(QAbstractButton):
             )
         if self.ring:
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.setPen(QPen(t.color("nav_active_text"), 2))
+            ring = "accent" if self.compact and not on else "nav_active_text"
+            p.setPen(QPen(t.color(ring), 2))
             p.drawRoundedRect(rect.adjusted(1, 1, -1, -1), 6, 6)
         p.end()
 
     def keyPressEvent(self, event) -> None:
-        menu = self.parent()
-        step = {Qt.Key.Key_Up: -1, Qt.Key.Key_Down: 1}.get(Qt.Key(event.key()))
-        if step is not None and isinstance(menu, SideMenu):
-            menu.move_focus(self, step)
+        keys = {Qt.Key.Key_Up: -1, Qt.Key.Key_Left: -1, Qt.Key.Key_Down: 1, Qt.Key.Key_Right: 1}
+        step = keys.get(Qt.Key(event.key()))
+        if step is not None and self.menu is not None:
+            self.menu.move_focus(self, step)
         elif event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             self.click()
         else:
@@ -347,9 +396,12 @@ class SideMenu(QFrame):
         self.buttons: list[NavButton] = []
         for index, (_key, text, icon) in enumerate(PAGES):
             btn = NavButton(text, icon, f"{text} (Ctrl+{index + 1})", self)
+            btn.menu = self
             self.group.addButton(btn, index)
             self.buttons.append(btn)
             col.addWidget(btn)
+        self.col = col
+        self.first_button_slot = col.indexOf(self.buttons[0])
         self.group.idClicked.connect(self.selected.emit)
         col.addStretch(1)
         self.foot = QWidget()
@@ -364,23 +416,25 @@ class SideMenu(QFrame):
         col.addWidget(self.foot)
         self.compact = False
 
-    def set_compact(self, compact: bool) -> None:
-        """Icons only (a rail) when the window is too narrow for the full menu. The names stay
+    def set_compact(self, compact: bool, row: QHBoxLayout | None = None) -> None:
+        """Narrow window: the menu hides and its entries move, icons only, into `row` (in the
+        header), so the page keeps the whole width. Wide again: they move back. The names stay
         as tooltips and accessible names."""
         if compact == self.compact:
             return
         self.compact = compact
-        self.setFixedWidth(RAIL_WIDTH if compact else MENU_WIDTH)
-        side = GRID if compact else 12
-        self.layout().setContentsMargins(side, 18, side, 18)
-        self.brand_name.setVisible(not compact)
-        self.foot.setVisible(not compact)
-        self.brand.setContentsMargins(0 if compact else 8, 0, 0 if compact else 8, 18)
-        for btn in self.buttons:
+        for i, btn in enumerate(self.buttons):
             btn.compact = compact
+            if compact and row is not None:
+                self.col.removeWidget(btn)
+                row.addWidget(btn)
+            else:
+                if row is not None:
+                    row.removeWidget(btn)
+                self.col.insertWidget(self.first_button_slot + i, btn)
             btn.updateGeometry()
             btn.update()
-        self.updateGeometry()
+        self.setVisible(not compact)
 
     def set_current(self, index: int) -> None:
         self.buttons[index].setChecked(True)
@@ -485,7 +539,7 @@ class SummaryCards(QWidget):
             self.detail.setText(s.note or "No Wi-Fi connection right now")
             self._clear()
             return
-        self.ssid.setText(s.ssid or "(no name)")
+        self.ssid.setText(display_name(s.ssid))
         self.detail.setText(f"Connected  |  {s.bssid or 'BSSID unknown'}")
         tone = theme.signal_tone(s.rssi_dbm)
         self.values["signal"].setText("-" if s.rssi_dbm is None else f"{s.rssi_dbm} dBm")
@@ -582,12 +636,13 @@ class DetailPanel(Surface):
             self.bssid.setText("")
             return
         tone = theme.signal_tone(rec.rssi_dbm)
-        self.name.setText(rec.ssid)
+        self.name.setText(display_name(rec.ssid))
         self.bssid.setText(rec.bssid)
-        self.signal.setText(f"{rec.rssi_dbm} dBm")
-        self.signal.set_token(tone)
-        self.word.setText(theme.TONE_WORDS[tone])
-        self.word.set_token(tone)
+        token = "mute" if tone == "none" else tone  # unknown: no colour of a level
+        self.signal.setText("-" if rec.rssi_dbm is None else f"{rec.rssi_dbm} dBm")
+        self.signal.set_token(token)
+        self.word.setText("Unknown" if tone == "none" else theme.TONE_WORDS[tone])
+        self.word.set_token(token)
         util = rec.utilisation_pct
         values = {
             "channel": _s(rec.channel),
