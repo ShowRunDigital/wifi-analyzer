@@ -26,6 +26,12 @@ APP = ensure_app()
 WINDOWS = ((1024, 750), (960, 640), (1120, 760))
 
 
+def settle():
+    """Let the layout and the zero-delay timers it starts (the legend's height) run out."""
+    for _ in range(6):
+        APP.processEvents()
+
+
 class BoxTests(unittest.TestCase):
     def test_boxes_that_only_touch_do_not_overlap(self):
         a = lb.Box(0, 0, 10, 10)
@@ -169,7 +175,7 @@ class DemoMapCase(unittest.TestCase):
         win.tabs.setCurrentIndex(ui.TAB_NAMES.index("survey"))
         tab = win.survey_tab
         tab.show_map()
-        APP.processEvents()
+        settle()
         return win, tab
 
     def projected_points(self, view):
@@ -408,12 +414,11 @@ class HiddenLabelTests(DemoMapCase):
     def test_the_note_says_how_many_are_not_printed_and_that_colour_shows_every_error(self):
         self.assertEqual(
             spv.hidden_text(5, 0),
-            "5 error numbers not printed; ring colour and shape still show every error",
+            "5 error numbers not printed; rings still show every error",
         )
         self.assertEqual(
             spv.hidden_text(2, 3),
-            "2 error numbers and 3 wall losses not printed; ring colour and shape still "
-            "show every error",
+            "2 error numbers, 3 wall losses not printed; rings show every error",
         )
         self.assertEqual(spv.hidden_text(0, 3), "3 wall losses not printed; hover a wall")
         self.assertEqual(spv.hidden_text(0, 0), "")
@@ -712,6 +717,39 @@ class ErrorRingTests(DemoMapCase):
         self.assertEqual(len(rings), len(s.points))
         self.assertIn("no error", spv.ring_detail(rings[1]))
 
+    @staticmethod
+    def mark_picture(cls, dark=False):
+        style = SceneStyle(dark, QColor("#1b1b1b" if dark else "#ffffff"), QColor("#666666"),
+                           QColor("#0f6cbd"))  # fmt: skip
+        img = QImage(40, 40, QImage.Format.Format_RGB32)
+        img.fill(QColor("#335577" if dark else "#9dc8f7"))
+        p = QPainter(img)
+        spv.paint_error_mark(p, QPointF(20, 20), cls, style, 1.0)
+        p.end()
+        return img
+
+    def classes_it_looks_like(self, cls, dark=False):
+        mine = self.mark_picture(cls, dark)
+        return [c for c, _l in spv.ERROR_KEY if c != cls and self.mark_picture(c, dark) == mine]
+
+    def test_a_ring_with_no_value_looks_like_no_other_class_in_either_theme(self):
+        classes = [c for c, _l in spv.ERROR_KEY]
+        self.assertIn(spv.E_NONE, classes)
+        self.assertGreaterEqual(len(classes), 6)
+        for dark in (False, True):
+            self.assertEqual(self.classes_it_looks_like(spv.E_NONE, dark), [], dark)
+            blank = QImage(40, 40, QImage.Format.Format_RGB32)
+            blank.fill(QColor("#335577" if dark else "#9dc8f7"))
+            self.assertNotEqual(self.mark_picture(spv.E_NONE, dark), blank)  # it is drawn
+        # the guard bites: a no-value mark drawn like a close one is reported as that class
+        real = spv.paint_error_mark
+
+        def as_close(p, c, cls, style, ms):
+            real(p, c, spv.E_CLOSE if cls == spv.E_NONE else cls, style, ms)
+
+        with mock.patch.object(spv, "paint_error_mark", as_close):
+            self.assertEqual(self.classes_it_looks_like(spv.E_NONE), [spv.E_CLOSE])
+
     def test_every_colour_class_has_a_key_entry_and_the_screen_legend_draws_it(self):
         self.assertEqual([c for c, _l in spv.ERROR_KEY],
                          ["over-large", "over-moderate", "close", "under-moderate",
@@ -810,6 +848,134 @@ class CompareMapTests(DemoMapCase):
                 self.assert_bar_clear(view)
                 self.assertTrue(scv.mark_short(marks[0]).startswith(f"AP {marks[0].number}"))
                 self.assertIn("estimate", scv.mark_label(marks[0]))
+
+
+class SmallWindowTests(DemoMapCase):
+    """The whole plan is in the visible map at the smallest window and the next size up, in
+    every mode, and none of it is under the legend (#30)."""
+
+    SIZES = ((960, 640), (1120, 760))
+    compare = CompareMapTests.compare
+    planning = PlanningMapTests.planning
+
+    def tab_for(self, mode, size):
+        if mode == "measure":
+            return self.window(size)[1]
+        return self.planning(size) if mode == "planning" else self.compare(size)
+
+    def failures(self, win, tab, size):
+        """What is wrong with the fitted plan in this window; [] when it is all in view."""
+        view, legend = tab.view, tab.legend
+        found = []
+        if (win.width(), win.height()) != size:
+            found.append(f"the window grew to {win.width()}x{win.height()}")
+        s = view.survey
+        plan = QRectF(view.vp.ox, view.vp.oy, s.plan.width * view.vp.zoom,
+                      s.plan.height * view.vp.zoom)  # fmt: skip
+        eps = 0.01
+        if (
+            not QRectF(0, 0, view.width(), view.height())
+            .adjusted(-eps, -eps, eps, eps)
+            .contains(plan)
+        ):
+            found.append(f"the plan {plan} is not inside the view {view.size()}")
+        seen = plan.translated(view.x(), view.y())  # in the parent's coordinates, as the legend
+        if seen.intersects(QRectF(legend.geometry())):
+            found.append(f"the plan {seen} is under the legend {legend.geometry()}")
+        if view.geometry().intersects(legend.geometry()):
+            found.append("the legend covers part of the view")
+        return found
+
+    def assert_whole_plan_in_view(self, win, tab, size, where):
+        view, legend = tab.view, tab.legend
+        self.assertEqual(self.failures(win, tab, size), [], where)
+        self.assertGreater(view.vp.zoom, 0.1, where)  # not shrunk to nothing
+        # the legend is never cut: what does not show is a scroll away
+        need = sv.legend_content_height(legend.font())
+        bar = legend.verticalScrollBar()
+        self.assertGreaterEqual(legend.viewport().height() + bar.maximum(), need, where)
+        self.assertGreaterEqual(legend.height(), min(sv.LEGEND_MIN_SHOWN, need), where)
+
+    def test_the_whole_plan_is_in_view_and_clear_of_the_legend_in_every_mode(self):
+        seen = 0
+        for size in self.SIZES:
+            for mode in ("measure", "planning", "difference"):
+                with self.subTest(window=size, mode=mode):
+                    tab = self.tab_for(mode, size)
+                    self.assertEqual(tab.view.mode, {"planning": "plan"}.get(mode, tab.view.mode))
+                    self.assertEqual(tab.view.diff_kind is not None, mode == "difference")
+                    self.assertEqual(tab.view.plan is not None, mode == "planning")
+                    self.assert_whole_plan_in_view(tab.window(), tab, size, (size, mode))
+                    seen += 1
+        self.assertEqual(seen, 6)
+
+    def test_the_guard_bites_on_a_legend_over_the_plan_and_a_window_that_grew(self):
+        tab = self.tab_for("measure", self.SIZES[0])
+        win = tab.window()
+        self.assertEqual(self.failures(win, tab, self.SIZES[0]), [])
+        view = tab.view
+        with mock.patch.object(type(tab.legend), "geometry",
+                               lambda _self: view.geometry()):  # fmt: skip
+            bad = self.failures(win, tab, self.SIZES[0])
+        self.assertTrue(any("under the legend" in f for f in bad), bad)
+        self.assertTrue(any("covers" in f for f in bad), bad)
+        self.assertTrue(any("grew" in f for f in self.failures(win, tab, (800, 500))))
+        saved = (view.vp.ox, view.vp.oy, view.vp.zoom)
+        view.vp.zoom, view.vp.oy = 1.0, 0.0  # a plan far taller than the view
+        self.assertTrue(any("not inside" in f for f in self.failures(win, tab, self.SIZES[0])))
+        view.vp.ox, view.vp.oy, view.vp.zoom = saved
+
+    def test_a_view_that_asks_for_more_height_than_the_window_has_is_caught(self):
+        with mock.patch.object(sv, "MIN_VIEW_HEIGHT", 400):  # the old failure: no room for both
+            tab = self.tab_for("measure", self.SIZES[0])
+            bad = self.failures(tab.window(), tab, self.SIZES[0])
+        self.assertTrue(bad, "a 400 px high view cannot fit with the legend at 960x640")
+
+    def test_the_plan_stays_in_view_after_a_resize_and_after_a_font_change(self):
+        for mode in ("measure", "planning", "difference"):
+            with self.subTest(mode=mode):
+                tab = self.tab_for(mode, self.SIZES[1])
+                win = tab.window()
+                win.resize(*self.SIZES[0])  # smaller: the fit follows the window
+                settle()
+                self.assert_whole_plan_in_view(win, tab, self.SIZES[0], (mode, "resized"))
+                font = QFont(win.font())
+                font.setPixelSize(round(font.pointSizeF() * 96 / 72) + 3)
+                win.setFont(font)  # a larger font changes the banner, the bar and the legend
+                settle()
+                size = (win.width(), win.height())  # the window may need to grow for it
+                self.assertGreaterEqual(size[0], 960)
+                self.assert_whole_plan_in_view(win, tab, size, (mode, "larger font"))
+                win.resize(*self.SIZES[1])
+                settle()
+                self.assert_whole_plan_in_view(
+                    win, tab, (win.width(), win.height()), (mode, "back")
+                )
+
+    def test_a_short_window_gives_the_legend_a_scroll_and_a_tall_one_the_whole_legend(self):
+        small = self.tab_for("measure", self.SIZES[0])
+        need = sv.legend_content_height(small.legend.font())
+        self.assertLess(small.legend.height(), need)  # short: scrolls
+        self.assertGreater(small.legend.verticalScrollBar().maximum(), 0)
+        tall = self.tab_for("measure", (1120, 900))
+        self.assertEqual(tall.legend.height(), need)  # room: all of it shows
+        self.assertEqual(tall.legend.verticalScrollBar().maximum(), 0)
+
+    def test_the_note_sits_beside_the_banner_at_960_and_still_says_the_same(self):
+        tab = self.planning(self.SIZES[0])
+        view = tab.view
+        text = spv.hidden_text(38, 0)
+        self.assertIn("38 error numbers not printed", text)
+        self.assertIn("rings still show every error", text)
+        note = spv.hidden_note_box(view.font(), 1.0, text, view.width())
+        banner = spv.banner_box(view.font(), 1.0)
+        self.assertEqual(note.top(), banner.top())  # in the banner's row, not under it
+        self.assertGreaterEqual(note.left(), banner.right())
+        self.assertLessEqual(note.right(), view.width() - 8)
+        # the control: the wording of the round before did not fit beside the banner
+        old = "38 error numbers not printed; ring colour and shape still show every error"
+        wrapped = spv.hidden_note_box(view.font(), 1.0, old, view.width())
+        self.assertGreater(wrapped.top(), banner.top())
 
 
 class LegendSwatchTests(unittest.TestCase):

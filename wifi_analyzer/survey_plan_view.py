@@ -222,9 +222,9 @@ class PlanLabels:
 
 def hidden_text(errors: int, walls: int) -> str:
     """The note for numbers not printed: how many, and that the marks still show them all."""
-    still = "ring colour and shape still show every error"
+    still = "rings still show every error"  # the rings carry each error's class by colour and shape
     if errors and walls:
-        return f"{errors} error numbers and {walls} wall losses not printed; {still}"
+        return f"{errors} error numbers, {walls} wall losses not printed; rings show every error"
     if errors:
         return f"{errors} error numbers not printed; {still}"
     if walls:

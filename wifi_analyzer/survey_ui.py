@@ -316,7 +316,7 @@ class SurveyTab(QWidget):
         self.map_page = QWidget()
         self.stack.addWidget(self.map_page)
         col = QVBoxLayout(self.map_page)
-        col.setContentsMargins(0, 2 * GRID, 0, GRID)
+        col.setContentsMargins(0, GRID, 0, GRID)  # no spare height: the map needs it (#30)
         col.setSpacing(GRID)
 
         row = QHBoxLayout()

@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from types import ModuleType
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -41,7 +41,7 @@ from PySide6.QtGui import (
     QPen,
     QWheelEvent,
 )
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QFrame, QScrollArea, QSizePolicy, QWidget
 
 from . import heatmap as hm
 from . import survey_model as sm
@@ -71,6 +71,9 @@ def _scv() -> ModuleType:
     return survey_compare_view
 
 
+MIN_VIEW_HEIGHT = 120  # px; the least the map view asks of the layout
+VIEW_FIRST = 230  # px the map is given before the legend gets more than LEGEND_MIN_SHOWN
+LEGEND_MIN_SHOWN = 44  # px of the legend that always show (it scrolls when the window is short)
 LEGEND_HEIGHT = 90  # px; an exported picture adds EXPORT_KEY_HEIGHT for the AP diamonds
 EXPORT_KEY_HEIGHT = 20
 HIT_RADIUS_PX = 9.0
@@ -633,6 +636,7 @@ def render_map_image(
 class SurveyView(QWidget):
     """The floor plan with the heatmap on it. Click, drag to pan, wheel to zoom."""
 
+    resized = Signal()  # the view's size changed (the legend shares the column's height)
     plan_clicked = Signal(float, float)  # plan pixels
     point_clicked = Signal(int)
     hovered = Signal(object)  # (x, y) in plan pixels, or None
@@ -676,7 +680,9 @@ class SurveyView(QWidget):
         self._last: QPointF | None = None
         self._panning = False
         self._auto_fit = True  # keep the whole plan in view on resize until the user moves it
-        self.setMinimumSize(320, 240)
+        # Short enough that the view and the legend both fit at the smallest window: with a
+        # taller minimum the layout let the legend cover the bottom of the map (#30).
+        self.setMinimumSize(320, MIN_VIEW_HEIGHT)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAutoFillBackground(False)
@@ -958,6 +964,12 @@ class SurveyView(QWidget):
     def resizeEvent(self, event: object) -> None:
         if self._auto_fit:
             self.fit()
+        self.resized.emit()
+
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.FontChange and self._auto_fit:
+            self.fit()  # the banner, note and scale bar are measured in this font
 
     def sizeHint(self) -> QSize:
         return QSize(720, 420)
@@ -1267,14 +1279,78 @@ class SurveyView(QWidget):
         return img
 
 
-class LegendWidget(QWidget):
-    """The legend under the map; it paints the same legend that is exported."""
+def legend_content_height(font: QFont) -> int:
+    """The height the whole legend needs in this font (three text lines and a swatch row)."""
+    return max(LEGEND_HEIGHT, 6 + 3 * QFontMetrics(font).height() + 14 + 4 + 6 + 6)
+
+
+class LegendWidget(QScrollArea):
+    """The legend under the map; it paints the same legend that is exported. The map has
+    first call on the height: the legend takes what is left (all of it when the window is
+    tall) and scrolls when that is less, so it never covers the map and none of its meaning
+    is cut (#30)."""
 
     def __init__(self, view: SurveyView, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.view = view
-        self.setFixedHeight(LEGEND_HEIGHT)
+        self.canvas = _LegendCanvas(view)
+        self.setWidget(self.canvas)
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setAccessibleName("Heatmap legend")
+        self._need = 0
+        self._sync_content()
+        view.resized.connect(self._later)
+
+    def _sync_content(self) -> None:
+        self._need = legend_content_height(self.font())
+        self.canvas.setFixedHeight(self._need)
+        self.setFixedHeight(self._need)
+
+    def _later(self) -> None:
+        """After the layout has placed both (while it is at it the legend's place is stale)."""
+        QTimer.singleShot(0, self.balance)
+
+    def balance(self) -> None:
+        """Share the height of the map and legend column: the legend's height is what is
+        left after the map has VIEW_FIRST, within LEGEND_MIN_SHOWN and the whole legend."""
+        lay = self.parentWidget().layout() if self.parentWidget() is not None else None
+        if lay is None or not self.isVisible():
+            return
+        total = self.geometry().bottom() + 1 - self.view.geometry().top()
+        gap = max(self.geometry().top() - self.view.geometry().bottom() - 1, 0)
+        want = max(min(total - gap - VIEW_FIRST, self._need), min(LEGEND_MIN_SHOWN, self._need))
+        if want != self.height():
+            self.setFixedHeight(want)
+
+    def sizeHint(self) -> QSize:
+        return QSize(320, self.height())
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(120, self.height())
+
+    def showEvent(self, event: QEvent) -> None:
+        super().showEvent(event)
+        self._later()
+
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.FontChange:
+            self._sync_content()
+            self._later()
+
+    def update(self) -> None:  # the tab asks for a repaint after every change
+        self.canvas.update()
+        super().update()
+
+
+class _LegendCanvas(QWidget):
+    def __init__(self, view: SurveyView) -> None:
+        super().__init__()
+        self.view = view
 
     def paintEvent(self, _event: object) -> None:
         p = QPainter(self)
