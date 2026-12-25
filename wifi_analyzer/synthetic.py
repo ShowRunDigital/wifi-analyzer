@@ -418,3 +418,143 @@ def demo_survey_after() -> sm.Survey:
         [(22.5, 13.5), (25.5, 13.5), (28.5, 13.5), (22.5, 16.5), (25.5, 16.5)],
         5.0,
     )
+
+
+# --------------------------------------------------------- demo controller data (synthetic)
+_CTRL_AP = "Cisco-IOS-XE-wireless-access-point-oper:"
+_CTRL_RRM = "Cisco-IOS-XE-wireless-rrm-oper:"
+_CTRL_BAND = {
+    "2.4": "dot11-2-dot-4-ghz-band",
+    "5": "dot11-5-ghz-band",
+    "6": "dot11-6-ghz-band",
+}
+# name, AP MAC, model, address, then radios:
+# (slot, band, channel, width, dBm, admin, oper, mode, [(bssid last byte, ssid)], util %, clients)
+# fmt: off
+_CTRL_APS: list[tuple] = [
+    (
+        "AP-Lobby",
+        "00:00:5e:00:53:a0",
+        "C9120AXI-B",
+        "192.0.2.21",
+        [
+            (0, "2.4", 6, 20, 9, "enabled", "radio-up", "radio-mode-local",
+             [(0x12, "Corp-Staff")], 62, 14),
+            (1, "5", 36, 80, 15, "enabled", "radio-up", "radio-mode-local",
+             [(0x10, "Corp-Staff")], 35, 23),
+        ],
+    ),
+    (
+        "AP-Warehouse",
+        "00:00:5e:00:53:a1",
+        "C9130AXI-B",
+        "192.0.2.22",
+        [
+            (0, "2.4", 1, 20, 6, "enabled", "radio-up", "radio-mode-local",
+             [(0x13, "Corp-Guest")], 21, 6),
+            (1, "5", 52, 40, 12, "enabled", "radio-up", "radio-mode-local",
+             [(0x11, "Corp-Staff")], 18, 8),
+        ],
+    ),
+    (
+        "AP-Roof",
+        "00:00:5e:00:53:a2",
+        "C9136I",
+        "192.0.2.23",
+        [
+            (1, "5", 149, 80, 17, "enabled", "radio-up", "radio-mode-local",
+             [(0x14, "Corp-Guest")], 44, 11),
+            (2, "6", 1, 160, 12, "enabled", "radio-up", "radio-mode-local",
+             [(0x18, "Corp-Staff")], 9, 3),
+        ],
+    ),
+    (
+        "AP-Lab",
+        "00:00:5e:00:53:a3",
+        "C9115AXI-B",
+        "192.0.2.24",
+        [
+            (0, "2.4", 11, 20, 8, "enabled", "radio-up", "radio-mode-local",
+             [(0x1A, "Lab \u2713")], 12, 2),
+            (1, "5", 100, 80, 14, "enabled", "radio-up", "radio-mode-local",
+             [(0x30, "Lab \u2713")], 5, 1),
+        ],
+    ),
+    (
+        "AP-Annex",
+        "00:00:5e:00:53:a4",
+        "CW9166I",
+        "192.0.2.25",
+        [
+            (0, "2.4", 3, 20, 5, "enabled", "radio-up", "radio-mode-monitor", [], 30, 0),
+            (1, "5", 44, 80, 11, "disabled", "radio-down", "radio-mode-local", [], 0, 0),
+            (2, "6", 5, 7, 10, "enabled", "radio-down", "radio-mode-local", [], 0, 0),
+        ],
+    ),
+]
+# fmt: on
+
+
+def demo_controller_docs(refresh: int = 0) -> dict[str, object]:
+    """The four controller lists as a controller would send them (RFC 7951 JSON), synthetic.
+    `refresh` moves the utilisation a little, so a second refresh visibly changes."""
+    names, capwap, radios, loads = [], [], [], []
+    for a, (name, mac, model, ip, rr) in enumerate(_CTRL_APS):
+        eth = mac[:-2] + f"{0xB0 + a:02x}"
+        names.append({"wtp-name": name, "wtp-mac": mac, "eth-mac": eth})
+        capwap.append(
+            {
+                "wtp-mac": mac,
+                "name": name,
+                "ip-addr": ip,
+                "device-detail": {"static-info": {"ap-models": {"model": model}}},
+            }
+        )
+        for r, (slot, band, ch, width, dbm, admin, oper, mode, vaps, util, sta) in enumerate(rr):
+            radios.append(
+                {
+                    "wtp-mac": mac,
+                    "radio-slot-id": slot,
+                    "admin-state": admin,
+                    "oper-state": oper,
+                    "radio-mode": mode,
+                    "current-active-band": _CTRL_BAND[band],
+                    "phy-ht-cfg": {"cfg-data": {"curr-freq": ch, "chan-width": width}},
+                    "radio-band-info": [
+                        {
+                            "band-id": _CTRL_BAND[band],
+                            "phy-tx-pwr-lvl-cfg": {"cfg-data": {"curr-tx-power-in-dbm": dbm}},
+                        }
+                    ],
+                    "vap-oper-config": [
+                        {
+                            "ap-vap-id": v,
+                            "wlan-id": v + 1,
+                            "bssid-mac": ":".join(
+                                f"{b:02x}" for b in _BSSID_PREFIX + bytes([last])
+                            ),
+                            "ssid": ssid,
+                        }
+                        for v, (last, ssid) in enumerate(vaps)
+                    ],
+                }
+            )
+            wobble = ((refresh * 7 + 3 * a + r) % 5) - 2 if util else 0
+            loads.append(
+                {
+                    "wtp-mac": mac,
+                    "radio-slot-id": slot,
+                    "load": {
+                        "cca-util-percentage": max(0, min(100, util + wobble)),
+                        "rx-util-percentage": util // 3,
+                        "tx-util-percentage": util // 5,
+                        "stations": sta,
+                    },
+                }
+            )
+    return {
+        "ap-name-mac-map": {_CTRL_AP + "ap-name-mac-map": names},
+        "capwap-data": {_CTRL_AP + "capwap-data": capwap},
+        "radio-oper-data": {_CTRL_AP + "radio-oper-data": radios},
+        "rrm-measurement": {_CTRL_RRM + "rrm-measurement": loads},
+    }

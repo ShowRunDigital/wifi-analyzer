@@ -6,6 +6,7 @@ nor Windows."""
 from __future__ import annotations
 
 import csv
+import dataclasses
 import json
 import math
 import tempfile
@@ -15,6 +16,9 @@ from pathlib import Path
 from . import (
     analysis,
     apnames,
+    controller_capture,
+    controller_client,
+    controller_model,
     export,
     monitor,
     parse,
@@ -299,6 +303,39 @@ def _check_report() -> str:
     return f"{pages} pages, {len(data) // 1024} KB"
 
 
+def _check_controller() -> str:
+    """Controller data on synthetic input: tolerant parsing, exact matching, capture
+    sanitising, and a client that can only GET and cannot skip certificate checks."""
+    import json
+    import ssl
+
+    docs = syn.demo_controller_docs()
+    snap = controller_model.parse_all(docs)
+    assert len(snap.radios) >= 7 and all(r.ap_name for r in snap.radios), snap
+    junk = {n: [None, 5, "x", {"a": [1]}] for n in controller_model.LIST_NAMES}
+    assert controller_model.parse_all(junk).radios == (), "junk produced radios"
+    scan = syn.DemoSource().scan().records
+    heard = controller_model.match_scan(snap.radios, scan)
+    assert 0 < len(heard) < len(snap.radios), heard
+    near_miss = dataclasses.replace(scan[0], bssid="02:00:5e:00:53:ff")
+    assert controller_model.match_scan(snap.radios, [near_miss]) == {}, "a near match was used"
+    blob = json.dumps(controller_capture.sanitise(docs))
+    for secret in ("AP-Lobby", "Corp-Staff", "192.0.2.21", "00:00:5e:00:53:a0"):
+        assert secret not in blob, secret
+    with tempfile.TemporaryDirectory(prefix="wifi-selftest-") as d:
+        path = Path(d) / "capture.json"
+        controller_capture.save_capture(path, docs)
+        back = controller_model.parse_all(controller_capture.load_capture(path))
+        assert len(back.radios) == len(snap.radios), "the capture did not read back"
+    ctx = controller_client.make_ssl_context()
+    assert ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname
+    assert controller_client._GetRequest("https://host.example/x").get_method() == "GET"
+    assert controller_client.clamp_auto_refresh(1) == controller_client.MIN_AUTO_REFRESH_S
+    secret = controller_client.Secret("synthetic-password")
+    assert "synthetic-password" not in repr(secret) + str(secret)
+    return f"{len(snap.radios)} radios, {len(heard)} heard"
+
+
 def _check_window() -> str:
     """Build the main window (never shown), check the icon, and report the Qt style."""
     from . import ui
@@ -310,7 +347,7 @@ def _check_window() -> str:
     win = ui.MainWindow(syn.DemoSource(), demo=True, autostart=False)
     try:
         assert not win.windowIcon().isNull(), "window icon is empty"
-        assert win.tabs.count() == 4, win.tabs.count()
+        assert win.tabs.count() == 5, win.tabs.count()
     finally:
         win.close()
     return f"style: {app.style().name()}"
@@ -329,6 +366,7 @@ CHECKS: list[tuple[str, Callable[[], str | None]]] = [
     ("requirements, findings and names file", _check_requirements),
     ("walk comparison and AP positions", _check_compare),
     ("planning prediction, walls and virtual APs", _check_predict),
+    ("controller data, matching, capture and GET-only client", _check_controller),
     ("PDF report written and read back", _check_report),
     ("main window and icon", _check_window),
 ]
