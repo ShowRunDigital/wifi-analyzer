@@ -23,6 +23,7 @@ import math
 import queue
 import threading
 from collections.abc import Callable
+from dataclasses import dataclass
 from types import ModuleType
 from typing import TYPE_CHECKING
 
@@ -30,6 +31,7 @@ from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
+    QFont,
     QFontMetrics,
     QImage,
     QKeyEvent,
@@ -43,6 +45,7 @@ from PySide6.QtWidgets import QWidget
 
 from . import heatmap as hm
 from . import survey_model as sm
+from .labels import Box
 from .survey_aps import ApPosition
 from .survey_compare import Comparison
 from .viewport import Viewport
@@ -71,6 +74,10 @@ def _scv() -> ModuleType:
 LEGEND_HEIGHT = 90  # px; an exported picture adds EXPORT_KEY_HEIGHT for the AP diamonds
 EXPORT_KEY_HEIGHT = 20
 HIT_RADIUS_PX = 9.0
+HIT_AP_PX = 12.0  # how near the pointer must be to an AP marker to read its details
+HALO = 1.2  # px (times mark scale) of paper colour round a label
+BAR_CORNERS = ("bl", "br", "tr", "tl")  # where the scale bar goes, first choice first
+BAR_MAX_PX = 140  # the longest the bar itself is drawn, before mark scaling
 CLICK_SLOP_PX = 5.0
 _INK_LIGHT, _INK_DARK = QColor("#191919"), QColor("#efefef")
 _PAPER_LIGHT, _PAPER_DARK = QColor(hm.PAPER_LIGHT), QColor(hm.PAPER_DARK)
@@ -185,6 +192,9 @@ class SceneStyle:
         self.surface = surface
         self.muted = muted
         self.accent = accent
+        # Screen rectangles that labels must keep clear of (set by paint_scene before the
+        # overlays are painted: the scale bar and the measured points).
+        self.avoid: list[QRectF] = []
 
 
 def masked_layer(
@@ -272,13 +282,16 @@ def paint_scene(
     under: Overlay | None = None,
     over: Overlay | None = None,
     rings: bool = True,
+    avoid_points: list[tuple[float, float]] | None = None,
+    bar_corners: tuple[str, ...] = BAR_CORNERS,
 ) -> None:
     """Paint the plan, the heat and the rings. With `numbers` each ring carries its point
     number (1 is the first point measured), the number a report's findings refer to.
     `mark_scale` enlarges rings, numbers and the scale bar for a picture that will be shown
     smaller than it is drawn. `under` is painted on the plan where the heat goes (instead of
     it, for a difference map) and `over` on top of the rings (AP positions); `rings=False`
-    leaves the rings and numbers to them."""
+    leaves the rings and numbers to them. `avoid_points` (plan pixels; default the survey's
+    points) are the measured points the scale bar and the labels keep clear of."""
     ms = mark_scale
     plan = QRectF(0, 0, survey.plan.width, survey.plan.height)
     p.save()
@@ -308,6 +321,13 @@ def paint_scene(
     p.drawRect(plan)
     p.restore()
 
+    bar = None
+    if scale_bar:
+        pts = avoid_points if avoid_points is not None else [(q.x, q.y) for q in survey.points]
+        bar = scale_bar_layout(survey, vp, size, ms, p.font(), pts, bar_corners)
+    style.avoid = point_boxes(vp, survey.points if rings else [], ms, numbers and rings)
+    if bar is not None:
+        style.avoid.append(QRectF(bar.box.x, bar.box.y, bar.box.w, bar.box.h))
     if under is not None:
         under(p, vp, style, size, ms)
     if heat is not None and grid is not None:
@@ -365,8 +385,23 @@ def paint_scene(
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawEllipse(QPointF(sx, sy), 11, 11)
         p.drawEllipse(QPointF(sx, sy), 5, 5)
-    if scale_bar:
-        _paint_scale_bar(p, vp, survey, style, size, ms)
+    if bar is not None:
+        _paint_scale_bar(p, bar, style, ms)
+
+
+def point_boxes(vp: Viewport, points: list, ms: float, numbers: bool) -> list[QRectF]:
+    """The screen rectangle each measured point takes: its ring and, with numbers, the digits
+    beside it (see _paint_numbers)."""
+    out = []
+    for n, pt in enumerate(points, start=1):
+        sx, sy = vp.to_screen(pt.x, pt.y)
+        r = 6.5 * ms
+        box = QRectF(sx - r, sy - r, 2 * r, 2 * r)
+        if numbers:
+            w = (len(str(n)) * 7 + 2) * ms
+            box = box.united(QRectF(sx + 7 * ms, sy - 17 * ms, w, 14 * ms))
+        out.append(box)
+    return out
 
 
 def _paint_numbers(
@@ -391,30 +426,83 @@ def _paint_numbers(
     p.restore()
 
 
-def _paint_scale_bar(
-    p: QPainter,
-    vp: Viewport,
+@dataclass(frozen=True)
+class ScaleBar:
+    box: Box
+    px: float  # length of the bar
+    label: str
+
+
+def scale_bar_size(survey: sm.Survey, ms: float, font: QFont) -> tuple[float, float] | None:
+    """The most room the scale bar's box can take (width, height), or None with no scale. Used
+    to leave room for it when the map is fitted to the window."""
+    if not survey.scale.px_per_m:
+        return None
+    f = QFont(font)
+    if ms != 1.0:
+        f.setPixelSize(max(round(12 * ms), 6))
+    fm = QFontMetrics(f)
+    pad = 8 * ms
+    wide = max(BAR_MAX_PX * ms, fm.horizontalAdvance(f"500 {survey.scale.unit}"))
+    return wide + 2 * pad, fm.height() + 2 * pad
+
+
+def scale_bar_layout(
     survey: sm.Survey,
-    style: SceneStyle,
+    vp: Viewport,
     size: QSize,
-    ms: float = 1.0,
-) -> None:
+    ms: float,
+    font: QFont,
+    points: list[tuple[float, float]],
+    corners: tuple[str, ...] = BAR_CORNERS,
+) -> ScaleBar | None:
+    """Where the scale bar goes: the first corner of the map (bottom left first) where its box
+    covers no measured point, else the corner that covers the fewest."""
     ppm = survey.scale.px_per_m
     if not ppm:
-        return
+        return None
+    f = QFont(font)
+    if ms != 1.0:
+        f.setPixelSize(max(round(12 * ms), 6))
+    unit_px = ppm * vp.zoom * (sm.M_PER_FT if survey.scale.unit == sm.UNIT_FT else 1.0)
+    length = nice_length(BAR_MAX_PX * ms / unit_px)  # in the user's unit
+    px = length * unit_px
+    label = f"{length:g} {survey.scale.unit}"
+    fm = QFontMetrics(f)
+    pad = 8 * ms
+    w = max(px, fm.horizontalAdvance(label)) + 2 * pad
+    h = fm.height() + 2 * pad
+    edge = 12 * ms
+    spots = {
+        "bl": (pad, size.height() - edge - h),
+        "br": (size.width() - pad - w, size.height() - edge - h),
+        "tr": (size.width() - pad - w, edge),
+        "tl": (pad, edge),
+    }
+    shown = [vp.to_screen(x, y) for x, y in points]
+    best: Box | None = None
+    best_hits = 0
+    for corner in corners:
+        box = Box(*spots[corner], w, h)
+        hits = sum(
+            1 for sx, sy in shown if box.inflated(5 * ms).overlaps(Box(sx - 1, sy - 1, 2, 2))
+        )
+        if best is None or hits < best_hits:
+            best, best_hits = box, hits
+        if hits == 0:
+            break
+    assert best is not None
+    return ScaleBar(best, px, label)
+
+
+def _paint_scale_bar(p: QPainter, bar: ScaleBar, style: SceneStyle, ms: float = 1.0) -> None:
     p.save()
     if ms != 1.0:
         font = p.font()
         font.setPixelSize(max(round(12 * ms), 6))
         p.setFont(font)
-    unit_px = ppm * vp.zoom * (sm.M_PER_FT if survey.scale.unit == sm.UNIT_FT else 1.0)
-    length = nice_length(140 * ms / unit_px)  # in the user's unit
-    px = length * unit_px
-    label = f"{length:g} {survey.scale.unit}"
-    fm = QFontMetrics(p.font())
     pad = 8 * ms
-    w = int(max(px, fm.horizontalAdvance(label)) + 2 * pad)
-    box = QRectF(pad, size.height() - 12 * ms - fm.height() - 2 * pad, w, fm.height() + 2 * pad)
+    box = QRectF(bar.box.x, bar.box.y, bar.box.w, bar.box.h)
     bg = QColor(style.paper)
     bg.setAlpha(210)
     p.setPen(Qt.PenStyle.NoPen)
@@ -423,10 +511,11 @@ def _paint_scale_bar(
     p.setPen(QPen(style.ink, 2 * ms))
     y = box.bottom() - 7 * ms
     tick = 4 * ms
+    px = bar.px
     p.drawLine(QPointF(box.left() + pad, y), QPointF(box.left() + pad + px, y))
     p.drawLine(QPointF(box.left() + pad, y - tick), QPointF(box.left() + pad, y + tick))
     p.drawLine(QPointF(box.left() + pad + px, y - tick), QPointF(box.left() + pad + px, y + tick))
-    p.drawText(QPointF(box.left() + pad, y - 8 * ms), label)
+    p.drawText(QPointF(box.left() + pad, y - 8 * ms), bar.label)
     p.restore()
 
 
@@ -486,7 +575,7 @@ def paint_legend(
         )
     ky += fm.height() + 6
     sw = QRectF(kx, ky, 22, 14)
-    p.fillRect(sw, style.paper)
+    p.fillRect(sw, style.surface)  # unpainted: nothing on it, so it is the legend's own ground
     p.setPen(QPen(style.muted, 1, Qt.PenStyle.DashLine))
     p.setBrush(Qt.BrushStyle.NoBrush)
     p.drawRect(sw)
@@ -768,8 +857,32 @@ class SurveyView(QWidget):
         )
         return SceneStyle(self.dark_paper(), base, muted, pal.color(QPalette.ColorRole.Highlight))
 
+    def detail_at(self, x: float, y: float) -> str:
+        """The full words of an AP label under a plan position (the map writes only a short
+        label), or an empty string."""
+        reach = HIT_AP_PX / self.vp.zoom
+        if self.plan is not None:
+            found = [
+                (math.hypot(ap.x - x, ap.y - y), _spv().ap_detail(i, ap))
+                for i, ap in enumerate(self.survey.virtual_aps)
+            ]
+            walk = self.plan.walk
+            if walk is not None:
+                for n in sorted({e.point for e in walk.entries}):
+                    pt = self.survey.points[n]
+                    found.append(
+                        (math.hypot(pt.x - x, pt.y - y) * 1.5, _spv().error_detail(walk, n))
+                    )  # an AP marker wins where it sits on a ring
+        else:
+            found = [(math.hypot(m.x - x, m.y - y), _scv().mark_label(m)) for m in self._marks()]
+        found = [f for f in found if f[0] <= reach]
+        return min(found)[1] if found else ""
+
     def value_text_at(self, x: float, y: float) -> str:
         """What the layer is at a plan position, in words (for the hover readout)."""
+        detail = "" if self.working else self.detail_at(x, y)
+        if detail:
+            return detail
         if self.plan is not None:
             return _spv().hover_text(self.plan, self.survey, x, y)
         if self.diff_kind is not None:
@@ -789,9 +902,32 @@ class SurveyView(QWidget):
 
     # ------------------------------------------------------------------- viewport
     def fit(self) -> None:
-        self.vp.fit(self.survey.plan.width, self.survey.plan.height, self.width(), self.height())
+        self.fit_viewport(self.vp, self.width(), self.height())
         self._auto_fit = True
         self.update()
+
+    def fit_viewport(self, vp: Viewport, width: int, height: int) -> None:
+        """Fit the whole plan into a view of this size, leaving a strip above it for the
+        PREDICTION banner and one below it for the scale bar when they would otherwise
+        cover the plan (beside a plan that is narrower than the view they need no strip)."""
+        s = self.survey
+        pw, ph = s.plan.width, s.plan.height
+        font = self.font()
+        banner = _spv().banner_box(font, 1.0) if self.plan is not None else None
+        bar = scale_bar_size(s, 1.0, font)
+        top = bottom = 8.0
+        for _ in range(3):
+            vp.fit(pw, ph, width, height, top=top, bottom=bottom)
+            rect = QRectF(vp.ox, vp.oy, pw * vp.zoom, ph * vp.zoom)
+            if banner is not None and rect.intersects(banner.adjusted(-4, -4, 4, 4)):
+                top = max(top, banner.bottom() + 8)
+            if bar is not None:
+                lay = scale_bar_layout(s, vp, QSize(width, height), 1.0, font, [], ("bl",))
+                assert lay is not None
+                box = QRectF(lay.box.x, lay.box.y, lay.box.w, lay.box.h)
+                if rect.intersects(box.adjusted(-4, -4, 4, 4)):
+                    bottom = max(bottom, height - box.top() + 4)
+        vp.fit(pw, ph, width, height, top=top, bottom=bottom)
 
     def resizeEvent(self, event: object) -> None:
         if self._auto_fit:
@@ -851,10 +987,13 @@ class SurveyView(QWidget):
         assert self._diff_cache is not None
         return self._diff_cache
 
-    def overlays(self, dark: bool) -> tuple[Overlay | None, Overlay | None, bool]:
-        """(under, over, rings): what is painted for the layer on show besides the plan."""
+    def overlays(
+        self, dark: bool, keep_all: bool = False
+    ) -> tuple[Overlay | None, Overlay | None, bool]:
+        """(under, over, rings): what is painted for the layer on show besides the plan.
+        `keep_all` is for a picture to export: no label may be left off for want of room."""
         if self.plan is not None:
-            return _spv().plan_overlays(self.plan, self.survey, dark)
+            return _spv().plan_overlays(self.plan, self.survey, dark, keep_all)
         marks = self._marks()
         if self.diff_kind is None:
             return None, (_scv().ap_over(marks) if marks else None), True
@@ -919,6 +1058,8 @@ class SurveyView(QWidget):
             under=under,
             over=over,
             rings=rings,
+            avoid_points=self._avoid_points(),
+            bar_corners=BAR_CORNERS[:-1] if self.plan is not None else BAR_CORNERS,
         )
         if self.working:
             self._paint_working(p, style)
@@ -927,6 +1068,13 @@ class SurveyView(QWidget):
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRect(self.rect().adjusted(1, 1, -1, -1))
         p.end()
+
+    def _avoid_points(self) -> list[tuple[float, float]]:
+        """Every measured point on show, in plan pixels (a comparison shows both walks)."""
+        pts = [(q.x, q.y) for q in self.survey.points]
+        if self.diff_kind is not None and self.comparison is not None:
+            pts += [(q.x, q.y) for q in self.comparison.before.points]
+        return pts
 
     def _paint_working(self, p: QPainter, style: SceneStyle) -> None:
         text = f"Calculating the heatmap for {len(self.survey.points)} points..."
@@ -994,6 +1142,7 @@ class SurveyView(QWidget):
             self._last = pos
         x, y = self._plan_pos(pos)
         inside = 0 <= x <= self.survey.plan.width and 0 <= y <= self.survey.plan.height
+        self.setToolTip(self.detail_at(x, y) if inside else "")
         self.hovered.emit((x, y) if inside else None)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
@@ -1070,22 +1219,27 @@ class SurveyView(QWidget):
         f = min(1.0, 2400 / longest)
         w, h = max(round(s.plan.width * f), 1), max(round(s.plan.height * f), 1)
         legend_h = LEGEND_HEIGHT + 6 + EXPORT_KEY_HEIGHT
-        img = QImage(max(w, 760), h + legend_h, QImage.Format.Format_ARGB32_Premultiplied)
+        # a prediction's banner gets a strip of its own above the plan, so it covers nothing
+        strip = round(_spv().banner_strip(self.font(), 1.0)) if self.plan is not None else 0
+        img = QImage(max(w, 760), strip + h + legend_h, QImage.Format.Format_ARGB32_Premultiplied)
         style = SceneStyle(False, QColor("#ffffff"), QColor("#666666"), QColor("#0f6cbd"))
         img.fill(style.paper)
         grid, heat = self.grid, self._heat
         if heat is not None and self.dark_paper():  # re-colour for white paper
             heat = heat_images(grid, self.spec, False) if grid is not None else None
         vp = Viewport()
-        vp.zoom, vp.ox, vp.oy = f, 0.0, 0.0
-        under, over, rings = self.overlays(False)
+        vp.zoom, vp.ox, vp.oy = f, 0.0, float(strip)
+        under, over, rings = self.overlays(False, True)
         p = QPainter(img)
         paint_scene(
-            p, vp, s, self.plan_image, heat, grid, self.spec, self.values, style, QSize(w, h),
+            p, vp, s, self.plan_image, heat, grid, self.spec, self.values, style,
+            QSize(w, strip + h),
             coverage=self._coverage() if grid is not None else None,
             under=under, over=over, rings=rings,
+            avoid_points=self._avoid_points(),
+            bar_corners=BAR_CORNERS[:-1] if self.plan is not None else BAR_CORNERS,
         )  # fmt: skip
-        self.paint_legend_now(p, QRectF(0, h, img.width(), legend_h), style, ap_key=True)
+        self.paint_legend_now(p, QRectF(0, strip + h, img.width(), legend_h), style, ap_key=True)
         p.end()
         return img
 
