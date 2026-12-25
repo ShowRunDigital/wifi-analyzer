@@ -46,7 +46,7 @@ short TCP connections to a server you name and sends nothing over them.
   choose a **Difference** layer (strongest signal, or second-strongest AP). See "Comparing two
   walks and AP positions" below.
 - **AP positions**: each AP is marked on the map where it was probably heard strongest, always
-  labelled as an *estimate* (a dashed outline and "low" where the confidence is low), and you
+  labelled as an *estimate* (a dashed outline, "(low)" after its label where the confidence is low; "(hand)" marks one you placed), and you
   can place or correct one by clicking the plan; those positions are saved in the survey file.
 - **Planning** (button on the Survey tab): before buying or moving an AP, draw walls (drywall,
   glass, coated glass, brick, concrete or custom, each with an editable loss in dB), place
@@ -362,7 +362,7 @@ All numbers and rules here are this project's own choices, not a standard.
   4 strongest readings (one per point) and places it at their centre, each weighted by its
   power relative to the strongest. An AP heard much louder at one point than anywhere else is
   placed at that point; one is never placed outside the walked points. Confidence is **low**
-  (drawn dashed, labelled "low", with the reasons listed in the Access points table and the
+  (drawn dashed, labelled "(low)", with the reasons listed in the Access points table and the
   report) if it was heard at fewer than 3 points, never stronger than -75 dBm, from readings
   spread more than 2 radii apart, or strongest on the edge of the walked area. It is never
   called high. **Place on the plan** (choose the AP, press the button, click the plan) stores
@@ -405,12 +405,24 @@ coverage (planning)" section only when the survey has a scale and at least one v
   drag an AP to move it, or type its position), Add AP, Delete (key or button) and Undo
   (Ctrl+Z; planning edits and point edits have separate undo lists, and planning mode undoes
   planning edits; it remembers the last 500 planning edits). At most 400 walls and 32 virtual APs; adding more is refused with a message.
+- **Compare with my walk.** The planning map shows only walls, virtual APs and the predicted
+  coverage until you tick **Compare with my walk** on the planning panel. The box is off each
+  time and is not saved in the survey file; it is greyed out (the tooltip says why) when the
+  survey has no measured points or nothing is matched to compare. Ticked, the map shows the
+  error marks, their numbers, the key to them, the "not printed" note and the error in the
+  hover readout, and the exported PNG matches the screen. The PDF report always lists the errors.
 - **Compared with a measured walk.** Match a virtual AP to a measured radio (the list holds the
   radios of the AP inventory, grouped by the same assumption as everywhere else, so two radios
   that assumption cannot tell apart are one). Each point that heard the radio then shows the
   signed error, **predicted minus measured** (plus means the prediction was too optimistic),
-  as a small ring on the map and in a list, with a summary (mean, typical size, RMS, range).
-  A point that did not hear the radio is not counted and no error is made up for it. The
+  in a list, with a summary (mean, typical size, RMS, range), and on the map as a mark for
+  the largest error at that point: a grey circle within 2 dB, a triangle pointing up (too
+  high, orange) or down (too low, purple), hollow for 3 to 5 dB and filled for 6 dB or more
+  (whole dB; the legend has the key). The number is printed beside a mark only where it
+  plainly belongs to that mark and no other; the map says how many are not printed, the
+  hover readout gives every error at a point and the PDF report lists them all. A point that
+  heard no matched radio is a dotted circle with a cross (no value, never a zero). A point
+  that did not hear the radio is not counted and no error is made up for it. The
   summary describes **only that walk and those radios**; it is never presented as an accuracy
   figure for other places, bands or walls, and says so when it rests on fewer than 10 points.
 - **Calculated off the UI thread.** Every edit drops the old prediction at once and starts a

@@ -337,7 +337,7 @@ class SurveyTab(QWidget):
         self.map_page = QWidget()
         self.stack.addWidget(self.map_page)
         col = QVBoxLayout(self.map_page)
-        col.setContentsMargins(0, 2 * GRID, 0, GRID)
+        col.setContentsMargins(0, GRID, 0, GRID)  # no spare height: the map needs it (#30)
         col.setSpacing(GRID)
 
         row = QHBoxLayout()
@@ -402,6 +402,8 @@ class SurveyTab(QWidget):
         )
         self.radius_spin.valueChanged.connect(self._on_radius_changed)
         row.addWidget(self.radius_spin)
+        self._layer_row = row
+        self._compare_index = row.count()  # "Compare with my walk" goes here in planning
         row.addStretch(1)
         self.btn_png = self._button(row, "Export PNG...", self.on_export_png)
         self.btn_csv = self._button(row, "Export CSV...", self.on_export_csv)
@@ -445,6 +447,8 @@ class SurveyTab(QWidget):
         plan_scroll.setAccessibleName("Planning tools")
         self.side_stack.addWidget(plan_scroll)
         self.side_stack.setFixedWidth(SIDE_WIDTH)
+        self._layer_row.insertWidget(self._compare_index, self.planner.compare)
+        self.planner.compare.hide()  # shown in planning mode only
         self.view.hovered.connect(self.planner.on_hover)
         self.view.ap_moved.connect(self.planner.on_ap_moved)
         self.view.plan_cancel.connect(self.planner.cancel)
@@ -522,8 +526,8 @@ class SurveyTab(QWidget):
         )
         pl.addWidget(
             _label(
-                "Diamonds: dashed is an estimate ('low' = low confidence), solid is placed by "
-                "hand.",
+                "Diamonds: dashed is an estimate ('(low)' = low confidence), solid is placed by "
+                "hand and labelled '(hand)'.",
                 muted=True,
                 wrap=True,
             )
@@ -757,6 +761,7 @@ class SurveyTab(QWidget):
         self.planner.set_active(on)
         self.side_stack.setCurrentIndex(1 if on else 0)
         self.side_stack.setFixedWidth(PLAN_WIDTH if on else SIDE_WIDTH)
+        self.planner.compare.setVisible(on)
         if on:
             self.planner.set_tool(TOOL_SELECT)
             self.say(

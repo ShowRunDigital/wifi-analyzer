@@ -14,12 +14,25 @@ class Viewport:
         self.ox = 0.0
         self.oy = 0.0
 
-    def fit(self, plan_w: float, plan_h: float, view_w: float, view_h: float, margin: float = 8):
-        """Show the whole plan, centred."""
-        avail_w, avail_h = max(view_w - 2 * margin, 1.0), max(view_h - 2 * margin, 1.0)
+    def fit(
+        self,
+        plan_w: float,
+        plan_h: float,
+        view_w: float,
+        view_h: float,
+        margin: float = 8,
+        top: float | None = None,
+        bottom: float | None = None,
+    ):
+        """Show the whole plan, centred between the margins. `top` and `bottom` default to
+        `margin`; a larger one leaves a strip for a banner or a scale bar."""
+        top = margin if top is None else top
+        bottom = margin if bottom is None else bottom
+        avail_w = max(view_w - 2 * margin, 1.0)
+        avail_h = max(view_h - top - bottom, 1.0)
         self.zoom = min(max(min(avail_w / plan_w, avail_h / plan_h), self.MIN_ZOOM), self.MAX_ZOOM)
         self.ox = (view_w - plan_w * self.zoom) / 2
-        self.oy = (view_h - plan_h * self.zoom) / 2
+        self.oy = top + (avail_h - plan_h * self.zoom) / 2
 
     def to_screen(self, x: float, y: float) -> tuple[float, float]:
         return x * self.zoom + self.ox, y * self.zoom + self.oy
