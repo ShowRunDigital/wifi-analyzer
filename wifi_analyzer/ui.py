@@ -70,6 +70,7 @@ from PySide6.QtWidgets import (
 from . import __version__, chart, export, parse, theme
 from . import heatmap as hm
 from . import synthetic as syn
+from .controller_ui import ControllerTab, MemoryStore
 from .graphs import ChannelGraph, SignalGraph
 from .monitor import MIN_SCAN_INTERVAL_S, ConnectionSample, History
 from .parse import ScanResult
@@ -82,7 +83,7 @@ MAX_LOG_ROWS = 1000  # same as History's default event cap
 UNVERIFIED_RATE = "unit unverified, assumed kbps"
 APP_USER_MODEL_ID = "ShowRunDigital.WiFiAnalyzer"  # no spaces; groups the taskbar button
 ICON_PATH = Path(__file__).resolve().parent / "assets" / "app.ico"
-TAB_NAMES = ("networks", "channels", "connection", "survey")
+TAB_NAMES = ("networks", "channels", "connection", "survey", "controller")
 # pictures --screenshots writes besides one per tab (each in light and dark)
 EXTRA_SHOTS = (
     "survey-results",
@@ -564,6 +565,12 @@ class MainWindow(QMainWindow):
             latency_connector=syn.demo_connector if self.demo else None,
         )
         self.tabs.addTab(self.survey_tab, "Survey")
+        self.controller_tab = ControllerTab(
+            demo=self.demo,
+            store=MemoryStore() if self.demo else None,
+            survey=self.survey_tab,
+        )
+        self.tabs.addTab(self.controller_tab, "Controller")
         body.addWidget(self.tabs, 1)
         outer.addLayout(body, 1)
         self.setCentralWidget(central)
@@ -793,6 +800,7 @@ class MainWindow(QMainWindow):
             self.set_status(f"{len(res.records)} networks at {_clock(time.time())}.{extra}")
             self.refresh_table()
             self.channel_graph.set_records(self.records)
+            self.controller_tab.set_scan(self.records)
             if self.latest is not None:
                 self.card.show_sample(self.latest, self._band_of(self.latest))
         elif kind == "conn":
@@ -920,6 +928,7 @@ class MainWindow(QMainWindow):
         self._stop.set()
         self._scan_now.set()
         self._timer.stop()
+        self.controller_tab.shutdown()
         super().closeEvent(event)
 
 

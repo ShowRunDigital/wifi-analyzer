@@ -611,6 +611,7 @@ class ScreenshotTests(unittest.TestCase):
                     "channels",
                     "connection",
                     "survey",
+                    "controller",
                     "survey-results",
                     "survey-compare",
                     "survey-plan",
@@ -627,6 +628,7 @@ class ScreenshotTests(unittest.TestCase):
                 "channels",
                 "connection",
                 "survey",
+                "controller",
                 "survey-results",
                 "survey-compare",
                 "survey-plan",
@@ -643,7 +645,7 @@ class ScreenshotTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="wifi-shots-") as d:
             target = Path(d) / "sub" / "dir"
             self.assertEqual(ui.render_screenshots(target), 0)
-            self.assertEqual(len(list(target.glob("*.png"))), 18)
+            self.assertEqual(len(list(target.glob("*.png"))), 20)
 
 
 if __name__ == "__main__":

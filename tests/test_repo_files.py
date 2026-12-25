@@ -45,6 +45,37 @@ class RepoFilesTests(unittest.TestCase):
         self.assertIn("survey-compare", ui.EXTRA_SHOTS)
         self.assertIn("survey-plan", ui.EXTRA_SHOTS)
 
+    def test_readme_has_the_controller_section_with_its_warnings(self):
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        start = readme.index("## Controller data (Cisco 9800), read-only")
+        section = readme[start : readme.index("\n## ", start + 5)]
+        for needle in (
+            "GET requests",
+            "privilege-15",
+            "can also change the controller",
+            "dedicated account",
+            "ip http secure-server",
+            "restconf",
+            "aaa",
+            "changes YOU make on the controller",
+            "always checked",
+            "never in a file",
+        ):
+            self.assertIn(needle, section)
+        self.assertNotIn("ip http authentication", readme)
+        warn = section.index("WARNING")
+        self.assertLess(warn, section.index("aaa new-model"))  # the warning comes first
+        self.assertLess(warn, section.index("ip http secure-server\nrestconf"))
+        for needle in (
+            "lock administrators out",
+            "show run | section aaa",
+            "show platform software yang-management process",
+            "17.12 chapter",
+            "no restconf",
+        ):
+            self.assertIn(needle, section)
+        self.assertIn("16 files", readme)
+
     def test_guard_finds_a_step_without_the_timeout(self):
         wf = "      - name: One\n        run: x\n      - name: Two\n        timeout-minutes: 3\n"
         self.assertNotIn("timeout-minutes: 3", step_block(wf, "One"))
