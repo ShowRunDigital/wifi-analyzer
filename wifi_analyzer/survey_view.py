@@ -937,18 +937,25 @@ class SurveyView(QWidget):
                 spv.hidden_note_box(font, 1.0, spv.HIDDEN_WORST, width)
             )
         bar = scale_bar_size(s, 1.0, font)
-        top = bottom = 8.0
-        for _ in range(3):
-            vp.fit(pw, ph, width, height, top=top, bottom=bottom)
-            rect = QRectF(vp.ox, vp.oy, pw * vp.zoom, ph * vp.zoom)
-            if banner is not None and rect.intersects(banner.adjusted(-4, -4, 4, 4)):
-                top = max(top, banner.bottom() + 8)
-            if bar is not None:
-                lay = scale_bar_layout(s, vp, QSize(width, height), 1.0, font, [], ("bl",))
-                assert lay is not None
-                box = QRectF(lay.box.x, lay.box.y, lay.box.w, lay.box.h)
-                if rect.intersects(box.adjusted(-4, -4, 4, 4)):
-                    bottom = max(bottom, height - box.top() + 4)
+        # The biggest fit that clears the banner and the bar: a strip is only given up where
+        # the plan, fitted without it, would cover one of them.
+        size = QSize(width, height)
+        tops = (8.0, banner.bottom() + 8) if banner is not None else (8.0,)
+        bottoms = (8.0, 12 + bar[1] + 4) if bar is not None else (8.0,)
+        best: tuple[float, float, float] | None = None
+        for top in tops:
+            for bottom in bottoms:
+                vp.fit(pw, ph, width, height, top=top, bottom=bottom)
+                rect = QRectF(vp.ox, vp.oy, pw * vp.zoom, ph * vp.zoom)
+                clear = banner is None or not rect.intersects(banner.adjusted(-4, -4, 4, 4))
+                if bar is not None and clear:
+                    lay = scale_bar_layout(s, vp, size, 1.0, font, [], ("bl",))
+                    assert lay is not None
+                    box = QRectF(lay.box.x, lay.box.y, lay.box.w, lay.box.h)
+                    clear = not rect.intersects(box.adjusted(-4, -4, 4, 4))
+                if clear and (best is None or vp.zoom > best[0]):
+                    best = (vp.zoom, top, bottom)
+        top, bottom = (best[1], best[2]) if best is not None else (tops[-1], bottoms[-1])
         vp.fit(pw, ph, width, height, top=top, bottom=bottom)
 
     def resizeEvent(self, event: object) -> None:

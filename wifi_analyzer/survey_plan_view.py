@@ -39,6 +39,7 @@ from .viewport import Viewport
 TOOL_WALL, TOOL_SELECT, TOOL_AP = "wall", "select", "ap"
 HIT_WALL_PX = 7.0
 HIT_AP_PX = 12.0
+RING_OUTER = 4.75  # px (times mark scale): an error ring's radius and half its pen
 MAX_WALL_LABELS = 40  # more walls than this are labelled only when selected
 
 _DASHES: dict[str, tuple[Qt.PenStyle, float]] = {
@@ -269,11 +270,21 @@ def error_detail(walk: pr.WalkError, index: int) -> str:
 
 
 def _text_item(
-    font: QFont, text: str, cx: float, cy: float, r: float, ms: float, also: tuple = ()
+    font: QFont,
+    text: str,
+    cx: float,
+    cy: float,
+    r: float,
+    ms: float,
+    also: tuple = (),
+    tight: bool = False,
 ) -> Item:
     fm = QFontMetrics(font)
     halo = HALO * ms
-    return Item(cx, cy, r, fm.horizontalAdvance(text) + 2 * halo, fm.height(), also)
+    # digits, signs and a slash do not reach the descender, so the box is one ascent tall
+    # (and drawn from its top by the ascent): two rows of numbers fit between rings
+    h = fm.ascent() + 1 if tight else fm.height()
+    return Item(cx, cy, r, fm.horizontalAdvance(text) + 2 * halo, h, also)
 
 
 def error_groups(walk: pr.WalkError) -> list[tuple[int, str, float]]:
@@ -345,48 +356,77 @@ def plan_labels(
             pt = survey.points[n]
             rings.append((text, QPointF(*vp.to_screen(pt.x, pt.y))))
             worsts.append(worst)
-    err_items = [_text_item(err_font, t, c.x(), c.y(), 4 * ms + 1, ms) for t, c in rings]
+    err_items = [
+        _text_item(err_font, t, c.x(), c.y(), RING_OUTER * ms, ms, tight=True) for t, c in rings
+    ]
     for _t, c in rings:
-        fixed.append(_box(c, 4 * ms + 1.5 * ms))
+        fixed.append(_box(c, RING_OUTER * ms))
     out = PlanLabels()
     ap_texts = [str(i + 1) if numbers_only else ap_label(i, ap) for i, ap in enumerate(aps)]
     ap_items = [
         _text_item(ap_font, t, c.x(), c.y(), 7 * ms + 1.5 * ms, ms)
         for t, c in zip(ap_texts, centres, strict=True)
     ]
-    placed = place(ap_items, bounds, fixed, gap=3 * ms)
-    out.aps = list(zip(ap_texts, placed, strict=True))
-    fixed += [bx for bx in placed if bx is not None]
     # the largest errors choose first, so a big one is never hidden while a small one is shown
     order = sorted(range(len(err_items)), key=lambda k: (-worsts[k], k))
-    got = place([err_items[k] for k in order], bounds, fixed, gap=2 * ms, drop=not keep_all)
-    placed = [None] * len(err_items)
-    for k, bx in zip(order, got, strict=True):
-        placed[k] = bx
-    out.errors = [(t, bx) for (t, _c), bx in zip(rings, placed, strict=True)]
+
+    def place_errors(blockers: list[Box], drop: bool) -> list[Box | None]:
+        got = place([err_items[k] for k in order], bounds, blockers, gap=0.5 * ms, drop=drop)
+        placed: list[Box | None] = [None] * len(err_items)
+        for k, bx in zip(order, got, strict=True):
+            placed[k] = bx
+        return placed
+
+    # First a trial of the error numbers with only the markers in the way: where they would go
+    # tells the AP and wall labels what they may cover if they must (the smallest errors),
+    # which is better than a label taking a big error's place just because it chose first.
+    trial = place_errors(list(fixed), drop=True)
+    soft = [(bx, 1.0 + worsts[k]) for k, bx in enumerate(trial) if bx is not None]
+    placed = place(ap_items, bounds, fixed, gap=3 * ms, soft=soft)
+    out.aps = list(zip(ap_texts, placed, strict=True))
     fixed += [bx for bx in placed if bx is not None]
     if len(walls) <= MAX_WALL_LABELS or state.sel_wall is not None:
-        wall_font = _bold(font, 11, ms)
-        idx, items = [], []
-        for i, w in enumerate(walls):
-            if len(walls) > MAX_WALL_LABELS and i != state.sel_wall:
-                continue
-            a, c = vp.to_screen(w.x1, w.y1), vp.to_screen(w.x2, w.y2)
-            text = wall_label(w, table)
-            if i == state.sel_wall:
-                text = f"{w.material} {text}"
-            mid = ((a[0] + c[0]) / 2, (a[1] + c[1]) / 2)
-            # if the middle is crowded the label slides along the wall
-            along = tuple(
-                (a[0] + (c[0] - a[0]) * t, a[1] + (c[1] - a[1]) * t) for t in (0.3, 0.7, 0.15, 0.85)
-            )
-            idx.append((i, text))
-            items.append(_text_item(wall_font, text, mid[0], mid[1], 3 * ms, ms, along))
-        # a wall's loss stays inside the plan beside its wall, or is left off (and said so)
-        plan = Box(vp.ox, vp.oy, survey.plan.width * vp.zoom, survey.plan.height * vp.zoom)
-        placed = place(items, plan, fixed, gap=2 * ms, drop=not keep_all)
-        out.walls = {i: (t, bx) for (i, t), bx in zip(idx, placed, strict=True)}
+        _place_walls(out, survey, state, walls, table, vp, font, ms, fixed, soft, keep_all)
+    placed = place_errors(fixed, drop=not keep_all)
+    out.errors = [(t, bx) for (t, _c), bx in zip(rings, placed, strict=True)]
     return out
+
+
+def _place_walls(
+    out: PlanLabels,
+    survey: sm.Survey,
+    state: PlanState,
+    walls: list[sm.Wall],
+    table: dict[str, float],
+    vp: Viewport,
+    font: QFont,
+    ms: float,
+    fixed: list[Box],
+    soft: list[tuple[Box, float]],
+    keep_all: bool,
+) -> None:
+    """The wall losses: each inside the plan beside its wall, or left off (and counted)."""
+    wall_font = _bold(font, 11, ms)
+    idx, items = [], []
+    for i, w in enumerate(walls):
+        if len(walls) > MAX_WALL_LABELS and i != state.sel_wall:
+            continue
+        a, c = vp.to_screen(w.x1, w.y1), vp.to_screen(w.x2, w.y2)
+        text = wall_label(w, table)
+        if i == state.sel_wall:
+            text = f"{w.material} {text}"
+        mid = ((a[0] + c[0]) / 2, (a[1] + c[1]) / 2)
+        # if the middle is crowded the label slides along the wall
+        along = tuple(
+            (a[0] + (c[0] - a[0]) * t, a[1] + (c[1] - a[1]) * t) for t in (0.3, 0.7, 0.15, 0.85)
+        )
+        idx.append((i, text))
+        items.append(_text_item(wall_font, text, mid[0], mid[1], 3 * ms, ms, along))
+    # a wall's loss stays inside the plan beside its wall, or is left off (and said so)
+    plan = Box(vp.ox, vp.oy, survey.plan.width * vp.zoom, survey.plan.height * vp.zoom)
+    placed = place(items, plan, fixed, gap=2 * ms, drop=not keep_all, soft=soft)
+    out.walls = {i: (t, bx) for (i, t), bx in zip(idx, placed, strict=True)}
+    fixed += [bx for bx in placed if bx is not None]  # the error numbers keep clear of them
 
 
 def _draw_label(p: QPainter, text: str, box: Box, style: SceneStyle, ms: float) -> None:

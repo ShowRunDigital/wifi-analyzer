@@ -11,6 +11,7 @@ from PySide6.QtCore import QRectF, QSize
 from PySide6.QtGui import QColor, QFont, QImage, QPainter
 
 from qt_env import ensure_app, wait_prediction
+from wifi_analyzer import heatmap as hm
 from wifi_analyzer import labels as lb
 from wifi_analyzer import survey_compare_view as scv
 from wifi_analyzer import survey_model as sm
@@ -22,7 +23,7 @@ from wifi_analyzer.survey_view import SceneStyle
 from wifi_analyzer.viewport import Viewport
 
 APP = ensure_app()
-WINDOWS = ((1024, 750), (960, 640))
+WINDOWS = ((1024, 750), (960, 640), (1120, 760))
 
 
 class BoxTests(unittest.TestCase):
@@ -59,6 +60,36 @@ class BoxTests(unittest.TestCase):
         self.assertEqual(len(crowded), 3)  # no room anywhere: still one box per label
 
 
+class PlacementTests(unittest.TestCase):
+    def test_a_box_inside_the_bounds_is_never_outside_them_by_rounding(self):
+        bounds = lb.Box(0, 0, 780, 286)
+        for k in range(400):
+            box = lb.Box(270.0 + k / 3, 79.0 + k / 7, 40.4 + k / 9, 12.0)
+            if box.right <= 780 and box.bottom <= 286:
+                self.assertEqual(box.outside_area(bounds), 0.0, box)
+        self.assertGreater(lb.Box(770, 100, 40, 12).outside_area(bounds), 100)  # the negative
+
+    def test_a_label_with_an_empty_spot_beside_it_is_placed_not_dropped(self):
+        # the demo's case: a spot with nothing in it, which rounding once made "outside"
+        bounds = lb.Box(0, 0, 780, 286)
+        item = lb.Item(290.0, 98.0, 5.0, 40.4, 12)
+        blockers = [lb.Box(324, 92, 11, 11), lb.Box(244, 92, 11, 11), lb.Box(245, 73, 30, 12)]
+        got = lb.place([item], bounds, blockers, gap=2.0, drop=True)[0]
+        self.assertIsNotNone(got)
+        self.assertEqual(lb.overlapping_pairs([got, *blockers]), [])
+
+    def test_among_free_places_the_one_covering_the_least_is_taken(self):
+        bounds = lb.Box(0, 0, 200, 12)
+        item = lb.Item(100, 6, 5, 30, 12)
+        first = lb.place([item], bounds, [])[0]
+        self.assertGreaterEqual(first.x, 100)  # nothing in the way: the right side, as always
+        soft = [(lb.Box(100, 0, 100, 12), 10.0), (lb.Box(0, 0, 100, 12), 1.0)]
+        got = lb.place([item], bounds, [], soft=soft)[0]
+        self.assertLess(got.right, 100)  # the left covers the cheaper thing
+        hard = lb.place([item], bounds, [lb.Box(0, 0, 100, 12)], soft=soft)[0]
+        self.assertGreaterEqual(hard.x, 100)  # a hard blocker still wins over the soft cost
+
+
 class CrowdTests(unittest.TestCase):
     def test_a_huge_crowd_costs_a_bounded_amount_of_work_and_loses_no_label(self):
         bounds = lb.Box(0, 0, 600, 400)
@@ -81,6 +112,8 @@ class DemoMapCase(unittest.TestCase):
     """The demo plan in the real window at the sizes of the issue."""
 
     def window(self, size):
+        hm.set_ap_names({})  # other tests leave names set, which changes how radios are grouped
+        self.addCleanup(hm.set_ap_names, {})
         win = ui.MainWindow(syn.DemoSource(), demo=True, autostart=False)
         self.addCleanup(win.deleteLater)
         win.resize(*size)
@@ -414,6 +447,113 @@ class HiddenLabelTests(DemoMapCase):
         mx, my = (w.x1 + w.x2) / 2, (w.y1 + w.y2) / 2
         self.assertIn("6 dB", tab.view.value_text_at(mx, my))
         self.assertIn("Wall 1", tab.view.value_text_at(mx, my))
+
+
+class DemoOutcomeTests(DemoMapCase):
+    """What the demo planning map shows at each window size, pinned (no clocks)."""
+
+    planning = PlanningMapTests.planning
+    grab_labels = PlanningMapTests.grab_labels
+    MIN_SHOWN = {(1120, 760): 0.95, (1024, 750): 0.75, (960, 640): 0.75}
+
+    def outcome(self, size):
+        tab = self.planning(size)
+        labels = self.grab_labels(tab)
+        view = tab.view
+        groups = spv.error_groups(tab.planner.state.walk)
+        font = spv._bold(view.font(), 10, 1.0)
+        rings = [QPointF_(view, tab, n) for n, _t, _w in groups]
+        return tab, labels, groups, font, rings
+
+    def test_most_error_numbers_and_all_wall_losses_show_where_they_fit(self):
+        for size in WINDOWS:
+            with self.subTest(window=size):
+                _tab, labels, groups, _f, _r = self.outcome(size)
+                shown = len(groups) - labels.hidden_errors
+                self.assertGreaterEqual(shown / len(groups), self.MIN_SHOWN[size], (size, shown))
+        _tab, labels, _g, _f, _r = self.outcome((1120, 760))
+        self.assertEqual(labels.hidden_walls, 0)
+
+    def violations(self, size, order_by=None):
+        """(violations, pairs met) for the demo at this window size. "Competes": a place the
+        hidden number could have used, where nothing but shown error numbers is in the way; a
+        shown number there must not be smaller than the hidden one. `order_by` replaces the
+        sizes the placement is ordered by (the true sizes are always the ones judged)."""
+        if order_by is None:
+            tab, labels, groups, font, rings = self.outcome(size)
+        else:
+            real = spv.error_groups
+            fake = lambda w: [(n, t, order_by(x)) for n, t, x in real(w)]  # noqa: E731 - test double
+            with mock.patch.object(spv, "error_groups", fake):
+                tab, labels, groups, font, rings = self.outcome(size)
+            groups = real(tab.planner.state.walk)  # judged by the true sizes
+        view = tab.view
+        bounds = lb.Box(0, 0, view.width(), view.height())
+        solid = [lb.Box(c[0] - 4.75, c[1] - 4.75, 9.5, 9.5) for c in rings]
+        sel = tab.planner.state.sel_ap
+        for i, a in enumerate(view.survey.virtual_aps):  # the marker and its selection ring
+            half = 7 + (6 if i == sel else 1.5)
+            solid.append(
+                lb.Box(*(v - half for v in view.vp.to_screen(a.x, a.y)), 2 * half, 2 * half)
+            )
+        solid += [b for _t, b in labels.aps]
+        # the banner, the room kept for the note beside it, and the scale bar
+        for r in (
+            spv.banner_box(view.font(), 1.0),
+            spv.hidden_note_box(view.font(), 1.0, spv.HIDDEN_WORST, view.width()),
+        ):
+            solid.append(lb.Box(r.x(), r.y(), r.width(), r.height()).inflated(2))
+        bar = sv.scale_bar_layout(
+            view.survey, view.vp, view.size(), 1.0, view.font(),
+            view._avoid_points(), sv.BAR_CORNERS[:-1],
+        )  # fmt: skip
+        solid.append(bar.box)
+        solid += [b for _t, b in labels.walls.values() if b is not None]
+        items = [
+            spv._text_item(font, t, c[0], c[1], 4.75, 1.0, tight=True)
+            for (_n, t, _w), c in zip(groups, rings, strict=True)
+        ]
+        found, met = [], 0
+        for h, (_t, hbox) in enumerate(labels.errors):
+            if hbox is not None:
+                continue
+            for c in lb.candidates(items[h], 0.5):
+                if c.outside_area(bounds) or any(c.overlaps(x) for x in solid):
+                    continue
+                in_the_way = [
+                    s_
+                    for s_, (_t2, sbox) in enumerate(labels.errors)
+                    if sbox is not None and c.overlaps(sbox)
+                ]
+                if not in_the_way:
+                    found.append((groups[h][1], "nothing"))  # a free place: it was not used
+                    continue
+                met += 1
+                if all(groups[s_][2] < groups[h][2] for s_ in in_the_way):
+                    # only smaller numbers hold the place: the larger one should have it
+                    found.append((groups[h][1], groups[in_the_way[0]][1]))
+        return found, met
+
+    def test_no_hidden_error_is_larger_than_a_shown_one_it_competes_with(self):
+        met = 0
+        for size in WINDOWS:
+            with self.subTest(window=size):
+                found, n = self.violations(size)
+                met += n
+                self.assertEqual(found, [])
+        self.assertGreater(met, 0, "the guard never met a competing pair")
+
+    def test_the_competition_guard_bites_when_the_smallest_go_first(self):
+        total = []
+        for size in WINDOWS:
+            found, _n = self.violations(size, order_by=lambda x: 100.0 - x)
+            total += found
+        self.assertTrue(total, "placing the smallest first was not caught")
+
+
+def QPointF_(view, tab, n):
+    pt = tab.survey.points[n]
+    return view.vp.to_screen(pt.x, pt.y)
 
 
 class CompareLabelTests(unittest.TestCase):

@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+EPS = 1e-6  # px squared: smaller areas are rounding, not overlap
+
 
 @dataclass(frozen=True)
 class Box:
@@ -44,7 +46,8 @@ class Box:
 
     def outside_area(self, bounds: Box) -> float:
         """The part of this box that lies outside `bounds`."""
-        return self.w * self.h - self.overlap_area(bounds)
+        out = self.w * self.h - self.overlap_area(bounds)
+        return out if out > EPS else 0.0  # a box exactly inside is not "outside" by rounding
 
 
 @dataclass(frozen=True)
@@ -60,11 +63,12 @@ class Item:
     also: tuple[tuple[float, float], ...] = ()
 
 
-def candidates(item: Item, gap: float = 3.0) -> list[Box]:
-    """The places tried for a label, nearest first: every centre in turn at the nearest
-    distance, then every centre again one and two lines farther out."""
-    out: list[Box] = []
+def candidate_rings(item: Item, gap: float = 3.0) -> list[list[Box]]:
+    """The places tried for a label, nearest first, in three rings: every centre in turn at the
+    nearest distance, then every centre again one and two lines farther out."""
+    rings: list[list[Box]] = []
     for extra in (0.0, item.h + gap, 2 * (item.h + gap)):
+        out: list[Box] = []
         for cx, cy in ((item.cx, item.cy), *item.also):
             d = item.r + gap + extra
             k = d * 0.7071
@@ -79,7 +83,18 @@ def candidates(item: Item, gap: float = 3.0) -> list[Box]:
                 Box(cx - k - w, cy - k - h, w, h),  # above left
                 Box(cx - k - w, cy + k, w, h),  # below left
             ]
-    return out
+            # above and below again, slid sideways (the marker stays under the label): in a
+            # row of markers closer together than a label is wide this lets labels share a band
+            for shift in (-0.5, 0.5, -0.25, 0.25, -0.75, 0.75):
+                out.append(Box(cx - w / 2 + shift * w, cy - d - h, w, h))
+                out.append(Box(cx - w / 2 + shift * w, cy + d, w, h))
+        rings.append(out)
+    return rings
+
+
+def candidates(item: Item, gap: float = 3.0) -> list[Box]:
+    """All the places tried for a label, nearest first."""
+    return [box for ring in candidate_rings(item, gap) for box in ring]
 
 
 BUDGET = 20000  # box comparisons one place() call may spend, so a huge survey paints at once
@@ -93,6 +108,7 @@ class _Index:
 
     def __init__(self) -> None:
         self._cells: dict[tuple[int, int], list[Box]] = {}
+        self._weight: dict[int, float] = {}
         self.tests = 0  # how many boxes have been compared so far
 
     def _keys(self, b: Box) -> list[tuple[int, int]]:
@@ -101,7 +117,9 @@ class _Index:
         y0, y1 = int(b.y // c), int(b.bottom // c)
         return [(x, y) for x in range(x0, x1 + 1) for y in range(y0, y1 + 1)]
 
-    def add(self, b: Box) -> None:
+    def add(self, b: Box, weight: float = 1.0) -> None:
+        if weight != 1.0:
+            self._weight[id(b)] = weight
         for k in self._keys(b):
             self._cells.setdefault(k, []).append(b)
 
@@ -114,20 +132,30 @@ class _Index:
                 if id(b) not in seen:
                     seen.add(id(b))
                     self.tests += 1
-                    total += box.overlap_area(b)
+                    total += box.overlap_area(b) * self._weight.get(id(b), 1.0)
         return total
 
 
 def place(
-    items: list[Item], bounds: Box, fixed: list[Box], gap: float = 3.0, drop: bool = False
+    items: list[Item],
+    bounds: Box,
+    fixed: list[Box],
+    gap: float = 3.0,
+    drop: bool = False,
+    soft: list[tuple[Box, float]] | None = None,
 ) -> list[Box | None]:
     """One box per item, in the same order. `fixed` is everything that must stay visible
     (markers, measured points, the scale bar); earlier items have the better places. With
     `drop` an item that has no free place gets None (the caller says it some other way)
-    instead of the place that hides least."""
+    instead of the place that hides least. `soft` are boxes a label may cover if it must, each
+    with the cost of covering it (per unit area): among the free places the one that covers
+    the least of them is taken, so what is covered is what matters least."""
     index = _Index()
     for b in fixed:
         index.add(b)
+    sidx = _Index()
+    for b, w in soft or ():
+        sidx.add(b, w)
     placed: list[Box | None] = []
     for item in items:
         if index.tests > BUDGET:  # a map this crowded has no clear place to find
@@ -135,15 +163,26 @@ def place(
             continue
         best: Box | None = None
         best_cost = 0.0
-        for box in candidates(item, gap):
-            cost = box.outside_area(bounds) * 4.0 + index.overlap(box)
-            if cost == 0.0:
-                best = box
+        for ring in candidate_rings(item, gap):
+            # within the nearest ring that has a free place, the free place that covers the
+            # least of the soft boxes (the first one, when none covers anything)
+            free_best: Box | None = None
+            free_cost = 0.0
+            for box in ring:
+                cost = box.outside_area(bounds) * 4.0 + index.overlap(box)
+                if cost == 0.0:
+                    covered = sidx.overlap(box) if soft else 0.0
+                    if free_best is None or covered < free_cost:
+                        free_best, free_cost = box, covered
+                    if covered == 0.0:
+                        break
+                elif best is None or cost < best_cost:
+                    best, best_cost = box, cost
+            if free_best is not None:
+                best = free_best
                 break
-            if best is None or cost < best_cost:
-                best, best_cost = box, cost
         assert best is not None
-        if drop and index.overlap(best) + best.outside_area(bounds) > 0.0:
+        if drop and index.overlap(best) + best.outside_area(bounds) > 0.0:  # no free place
             placed.append(None)
             continue
         placed.append(best)
