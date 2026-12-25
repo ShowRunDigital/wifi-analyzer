@@ -208,6 +208,46 @@ class LatencyTests(Case):
         self.assertEqual((lat.failed, lat.median_ms), (sl.ATTEMPTS, None))
         self.assertIn("none of", tab.message.text())
 
+    def test_partial_failure_is_visible_in_message_layer_and_readout(self):
+        calls = []
+
+        def flaky(address, timeout):
+            calls.append(1)
+            if len(calls) != 1:  # one success of five, at 10 ms
+                raise ConnectionRefusedError("refused")
+
+            class C:
+                def close(self):
+                    pass
+
+            return C()
+
+        tab = self.make(Conn(), flaky)
+        self.latency_on(tab)
+        tab.start_measurement(100.0, 100.0)
+        wait_idle(tab)
+        lat = tab.survey.points[0].active.latency
+        self.assertEqual(lat.failed, sl.ATTEMPTS - 1)
+        self.assertIsNotNone(lat.median_ms)
+        self.assertIn("4 of 5 failed", tab.message.text())
+        tab.set_layer(hm.LATENCY)
+        tab.view.refresh_now()
+        value = tab.view.values[0]
+        self.assertEqual(hm.band_index(tab.current_spec(), value), hm.N_BANDS - 1)
+        self.assertIn("failures", tab.view.value_text_at(100.0, 100.0))
+        self.assertIn("any connect failed", tab.active_hint.text())
+        self.assertIn("any connect failed", hm.band_labels(tab.current_spec())[-1])
+
+    def test_an_estimated_signal_is_marked(self):
+        tab = self.make(Conn(sample(rssi=-61, rssi_estimated=True)))
+        tab.start_measurement(100.0, 100.0)
+        wait_idle(tab)
+        self.assertIn("estimated", tab.message.text())
+        tab.set_layer(hm.CONNECTED)
+        self.assertIn("1 point uses a signal Windows estimated", tab.active_hint.text())
+        tab.set_layer(hm.STRONGEST)
+        self.assertNotIn("estimated", tab.active_hint.text())
+
     def test_an_unusable_target_stops_before_anything_starts_and_is_not_echoed(self):
         tab = self.make(Conn())
         tab.latency_box.setChecked(True)
@@ -382,6 +422,8 @@ class ResultsAndReportTests(Case):
         self.assertIn("not part of the requirement verdict", text)
         self.assertIn("Lobby AP (02:00:00:00:00:a1)", text)
         self.assertIn("(this project's choice, not a standard)", text)
+        self.assertIn("Some connects failed at: 2.", text)
+        self.assertIn("same band", text)
 
     def test_masking_covers_every_name_and_address_of_the_active_section(self):
         _, cap = self.pdf(active_survey(), mask=True)

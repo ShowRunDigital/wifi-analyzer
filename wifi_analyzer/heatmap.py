@@ -43,7 +43,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from . import survey_active
-from .survey_model import NOT_HEARD_DBM, Point, Reading
+from .survey_model import MAX_LATENCY_MS, NOT_HEARD_DBM, Point, Reading
 
 STRONGEST = "strongest"
 NETWORK = "network"
@@ -55,10 +55,13 @@ CONNECTED = "connected"
 LATENCY = "latency"
 STICKY = "sticky"
 
-# What a latency test where every connect failed is worth on the latency layer: a stand-in
-# for "slower than any answer", so the place is never shown better than it measured. It is
-# only a stand-in; the screens say "no connect succeeded". Project choice.
-LATENCY_FAILED_MS = 5000.0
+# Failure on the latency layer. A point where ANY connect failed (one of five, or all) is put
+# in a degraded class, whatever its median: it is never shown better than it behaved. The class
+# is a value far above anything real (a real median is at most survey_model.MAX_LATENCY_MS,
+# because a connect slower than the hard timeout counts as failed and the file refuses more), so
+# it cannot be mistaken for a measured time; a cell that blends it with a good value stays
+# above that range too. The screens say "connect failures", never a number, for these values.
+LATENCY_DEGRADED_MS = 1e9
 # Latency colour bands in ms (project choice, not a standard): below 20, 20-49, 50-149, 150+.
 LATENCY_EDGES = (20.0, 50.0, 150.0)
 
@@ -189,7 +192,9 @@ def _active_value(spec: LayerSpec, point: Point) -> float:
         lat = None if point.active is None else point.active.latency
         if lat is None:
             return math.nan
-        return LATENCY_FAILED_MS if lat.median_ms is None else float(lat.median_ms)
+        if lat.failed or lat.median_ms is None:
+            return LATENCY_DEGRADED_MS
+        return float(lat.median_ms)
     st = survey_active.sticky_at(point, spec.gap_db)
     if st.gap_db is None:  # not connected, uncertain or not measured: never a number
         return math.nan
@@ -265,8 +270,8 @@ def format_value(spec: LayerSpec, value: float | None) -> str:
         return "no measurement nearby"
     info = LAYERS[spec.kind]
     if spec.kind in ACTIVE_KINDS:
-        if spec.kind == LATENCY and value >= LATENCY_FAILED_MS:
-            return "no connect succeeded"
+        if spec.kind == LATENCY and value > MAX_LATENCY_MS:
+            return "connect failures here or nearby"
         return f"{value:.0f} {info.unit}"
     if info.signal:
         return "not heard" if value <= NOT_HEARD_DBM else f"{value:.0f} dBm"
@@ -301,7 +306,9 @@ def band_labels(spec: LayerSpec) -> list[str]:
     if spec.kind in (LATENCY, STICKY):
         unit = LAYERS[spec.kind].unit
         i = [f"{x:g}" for x in e]
-        last = f"{i[2]} {unit} or more" + (" (or none)" if spec.kind == LATENCY else "")
+        last = f"{i[2]} {unit} or more" + (
+            ", or any connect failed" if spec.kind == LATENCY else ""
+        )
         return [
             f"below {i[0]} {unit}",
             f"{i[0]} to under {i[1]}",

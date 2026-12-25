@@ -664,6 +664,23 @@ class SurveyTab(QWidget):
         self.key_box.setVisible(kind in (hm.NETWORK, hm.AP))
         self.ap_hint.setVisible(kind in (hm.SECOND, hm.AP_COUNT, hm.OVERLAP))
         self.active_hint.setVisible(kind in hm.ACTIVE_KINDS)
+        text = ACTIVE_ASSUMPTION
+        if kind == hm.CONNECTED:
+            est = sum(
+                1
+                for p in self.survey.points
+                if survey_active.connected_dbm(p) is not None
+                and (p.active.start.rssi_estimated or p.active.end.rssi_estimated)
+            )
+            if est:
+                text += (
+                    " 1 point uses a signal Windows estimated."
+                    if est == 1
+                    else f" {est} points use a signal Windows estimated."
+                )
+        elif kind == hm.LATENCY:
+            text += " A point where any connect failed is in the top band."
+        self.active_hint.setText(text)
         self.layer_box.setToolTip(
             "A Difference layer needs a comparison (Compare with...)" if self.other is None else ""
         )
@@ -1004,6 +1021,10 @@ class SurveyTab(QWidget):
                     f" Latency: median {lat.median_ms:.0f} ms, {lat.failed} of "
                     f"{lat.attempts} failed."
                 )
+        if survey_active.connected_dbm(point) is not None and (
+            a.start.rssi_estimated or a.end.rssi_estimated
+        ):
+            text += " The signal is estimated by Windows from the link quality."
         st = survey_active.sticky_at(point, self.survey.sticky_gap_db)
         if st.state == survey_active.FLAGGED and st.gap_db is not None:
             text += f" Stayed on a weaker AP: {st.gap_db:g} dB below the strongest."

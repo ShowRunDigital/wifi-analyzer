@@ -12,7 +12,15 @@ The point is NOT judged, never flagged, whenever the comparison would rest on un
   connection query, a different source and a different moment);
 * the connection roamed, dropped or came up between the start and the end of the point (which
   radio was connected at scan time is unknown);
-* the network name is hidden or unknown (radios of the same network cannot be told apart).
+* the network name is hidden or unknown (radios of the same network cannot be told apart);
+* the connected radio's band is unknown.
+
+Radios are compared on the SAME band only: a 2.4 GHz radio is normally heard stronger than a
+5 GHz one, so comparing across bands would flag healthy clients. A stronger radio of the same
+network on another band is not flagged; it is only noted (`Sticky.other_band_dbm`).
+
+The signals compared are both read from the scan, never from the connection query, so a signal
+that Windows estimated from the link quality (`Link.rssi_estimated`) is never what flags a point.
 
 Only two instants are known per point (just before the scan and just after everything ended),
 so a drop and a return between them is not seen.
@@ -24,6 +32,7 @@ import statistics
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from . import parse
 from . import survey_model as sm
 
 FLAGGED = "flagged"
@@ -54,6 +63,9 @@ class Sticky:
     connected_bssid: str | None = None
     ssid: str = ""
     reason: str = ""
+    other_band_dbm: int | None = (
+        None  # a stronger radio of the network on another band (not compared)
+    )
 
 
 def connected_dbm(point: sm.Point) -> int | None:
@@ -101,9 +113,18 @@ def sticky_at(point: sm.Point, gap_db: float) -> Sticky:
                 "query comes from a different source and time, so it is not compared"
             ),
         )
-    same = [r for r in best.values() if r.ssid == cur.ssid]
+    if mine.band == parse.BAND_UNKNOWN:
+        return Sticky(
+            UNCERTAIN,
+            ssid=cur.ssid,
+            connected_bssid=cur.bssid,
+            reason="the band of the connected AP is unknown, so radios cannot be compared",
+        )
+    network = [r for r in best.values() if r.ssid == cur.ssid]
+    same = [r for r in network if r.band == mine.band]
     top = max([*same, mine], key=lambda r: (r.rssi_dbm, r.bssid))
     gap = float(top.rssi_dbm - mine.rssi_dbm)
+    elsewhere = [r.rssi_dbm for r in network if r.band != mine.band and r.rssi_dbm > mine.rssi_dbm]
     return Sticky(
         FLAGGED if gap >= gap_db else OK,
         gap_db=gap,
@@ -112,6 +133,7 @@ def sticky_at(point: sm.Point, gap_db: float) -> Sticky:
         best_bssid=top.bssid,
         connected_bssid=cur.bssid,
         ssid=cur.ssid,
+        other_band_dbm=max(elsewhere) if elsewhere else None,
     )
 
 
@@ -141,6 +163,8 @@ class ActiveSummary:
     sticky: tuple[StickyPoint, ...]
     sticky_ok: int
     sticky_uncertain: tuple[int, ...]
+    other_band: tuple[int, ...]  # a stronger radio of the network exists, but on another band
+    connected_estimated: tuple[int, ...]  # connected signal estimated from the link quality
     networks: tuple[tuple[str, int], ...]  # (network name, points connected to it at the start)
     latency_points: int
     latency_slowest: tuple[float, int] | None  # (median ms, point number)
@@ -177,6 +201,8 @@ def summarize(survey: sm.Survey) -> ActiveSummary:
     dead: list[int] = []
     ssids: set[str] = set()
     on_network: dict[str, int] = {}
+    other_band: list[int] = []
+    estimated: list[int] = []
     measured = 0
     for n, p in enumerate(survey.points, start=1):
         a = p.active
@@ -198,6 +224,8 @@ def summarize(survey: sm.Survey) -> ActiveSummary:
         c = connected_dbm(p)
         if c is not None:
             conn_values.append((c, n))
+            if a.start.rssi_estimated or a.end.rssi_estimated:
+                estimated.append(n)
         if a.latency is not None:
             if a.latency.median_ms is None:
                 dead.append(n)
@@ -219,6 +247,8 @@ def summarize(survey: sm.Survey) -> ActiveSummary:
             ssids.add(s.ssid)
         elif s.state == OK:
             ok += 1
+            if s.other_band_dbm is not None:
+                other_band.append(n)
         elif s.state == UNCERTAIN:
             uncertain.append(n)
     worst = min(conn_values) if conn_values else None
@@ -237,6 +267,8 @@ def summarize(survey: sm.Survey) -> ActiveSummary:
         sticky=tuple(sticky),
         sticky_ok=ok,
         sticky_uncertain=tuple(uncertain),
+        other_band=tuple(other_band),
+        connected_estimated=tuple(estimated),
         networks=tuple(sorted(on_network.items(), key=lambda kv: (-kv[1], kv[0]))),
         latency_points=len(lat) + len(dead),
         latency_slowest=slow,
@@ -272,6 +304,11 @@ def describe(
             f"  Connected signal: weakest {dbm} dBm at point {n}, median "
             f"{s.connected_median:g} dBm over {_points(s.connected_points)}."
         )
+        if s.connected_estimated:
+            lines.append(
+                "  Estimated by Windows from the link quality, not measured, at: "
+                f"{_list(s.connected_estimated)}."
+            )
     else:
         lines.append("  No point was connected at both its start and its end.")
     if s.networks:
@@ -305,8 +342,8 @@ def describe(
     lines.append("Stayed on a weaker AP")
     lines.append(
         f"  Rule (this project's choice, not a standard): flagged when the strongest radio of "
-        f"the same network in the same scan is at least {s.gap_db:g} dB stronger than the "
-        "connected one."
+        f"the same network and the same band in the same scan is at least {s.gap_db:g} dB "
+        "stronger than the connected one (both signals are read from that scan)."
     )
     if s.sticky:
         lines.append(f"  Flagged at {_points(len(s.sticky))}:")
@@ -322,6 +359,11 @@ def describe(
         lines.append("  No point was flagged.")
     if s.sticky_uncertain:
         lines.append(f"  Not judged (uncertain data, never flagged): {_list(s.sticky_uncertain)}.")
+    if s.other_band:
+        lines.append(
+            "  A stronger radio of the same network was heard on another band, which is not "
+            f"compared (bands differ), at: {_list(s.other_band)}."
+        )
     lines.append(f"  Not flagged: {s.sticky_ok} point{'' if s.sticky_ok == 1 else 's'} judged.")
     lines.append("")
     lines.append(LIMITS_NOTE)

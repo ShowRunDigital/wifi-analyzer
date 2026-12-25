@@ -289,14 +289,21 @@ rules here are this project's own choices, not a standard or a vendor's figures.
   in memory**: they are not in the survey file, the report, any export, the settings, an error
   message or a log. Enter them again after a restart.
 - **Stayed on a weaker AP**: a point is flagged when the strongest radio of the SAME network
-  name in the same scan is at least the gap (default 10 dB, editable, saved in the survey)
-  stronger than the connected radio, using the connected radio's signal from that same scan. It
+  name AND the SAME band in the same scan is at least the gap (default 10 dB, editable, saved in
+  the survey) stronger than the connected radio, using the connected radio's signal from that
+  same scan. Other bands are never compared (2.4 GHz is normally heard stronger than 5 GHz, so
+  that would flag healthy clients); a stronger radio of the network on another band is only
+  listed as a note. A signal Windows estimated from the link quality is marked everywhere and
+  never decides a flag (both signals compared come from the scan). A point
   is **not judged, never flagged**, when that would rest on uncertain data: the connected radio
   was not heard in the scan (the connection query is another source and another moment), the
-  connection roamed or dropped during the point, or the network name is hidden.
+  connection roamed or dropped during the point, the network name is hidden or the connected
+  radio's band is unknown.
 - **Layers**: Connected signal (the weaker of the start and the end, only when connected at
-  both), Latency (the median; a point where every connect failed counts as slower than the
-  last band, so it is never shown better than it measured) and Stayed on a weaker AP (the gap
+  both), Latency (the median of a point where every connect worked; a point where ANY connect
+  failed, even one of five, is put in the top band whatever its median, so it is never shown
+  better than it behaved. That class is a value far above any real time, which is at most 10 s
+  because a slower connect counts as failed; the screens say "connect failures", never a time) and Stayed on a weaker AP (the gap
   in dB, hatched from the threshold). A point with no value on a layer is left out and its ring
   is hollow: unmeasured is unmeasured, never zero. A cell with several points shows the worst
   of them, as on every layer. Latency bands (below 20, 20, 50, 150 ms) are project choices.

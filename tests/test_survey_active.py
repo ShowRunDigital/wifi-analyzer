@@ -172,30 +172,35 @@ class LatencyTests(unittest.TestCase):
         srv.listen(8)
         port = srv.getsockname()[1]
         got_data = []
+        stop = threading.Event()
+        seen_all = threading.Event()
 
         def accept():
             while True:
-                try:
-                    c, _ = srv.accept()
-                except OSError:
+                c, _ = srv.accept()
+                if stop.is_set():
+                    c.close()
                     return
-                c.settimeout(0.5)
-                try:
-                    got_data.append(c.recv(10))
-                except OSError:
-                    got_data.append(b"timeout")
+                # blocks until the client closes: b"" means it closed without sending anything
+                got_data.append(c.recv(10))
                 c.close()
+                if len(got_data) == 3:
+                    seen_all.set()
 
         t = threading.Thread(target=accept, daemon=True)
         t.start()
         try:
             got = sl.run_latency(sl.parse_target("127.0.0.1", port), attempts=3)
+            self.assertTrue(seen_all.wait(10), "the listener saw every connect")
         finally:
+            stop.set()
+            socket.create_connection(("127.0.0.1", port), timeout=5).close()  # wakes accept
+            t.join(10)
             srv.close()
-            t.join(5)
+        self.assertFalse(t.is_alive())
         self.assertEqual((got.attempts, got.failed), (3, 0))
         self.assertIsNotNone(got.median_ms)
-        self.assertTrue(all(d == b"" for d in got_data), "no payload may be sent")
+        self.assertEqual(got_data, [b"", b"", b""], "no payload may be sent")
 
     def test_a_closed_loopback_port_is_a_counted_failure(self):
         s = socket.socket()
@@ -251,6 +256,36 @@ class StickyTests(unittest.TestCase):
         p = point([reading(A, -69), reading(B, -60)], link(bssid=A, rssi=-69))
         self.assertEqual(self.sticky(p, 8).state, sa.FLAGGED)
         self.assertEqual(self.sticky(p, 12).state, sa.OK)
+
+    def test_other_band_radios_are_never_compared_but_are_noted(self):
+        b24 = sm.Reading(B, "Corp", -45, 6, "2.4 GHz")
+        p = point([reading(A, -75), b24], link(bssid=A, rssi=-75))
+        s = self.sticky(p)
+        self.assertEqual(s.state, sa.OK, "2.4 GHz is normally stronger: not a sticky client")
+        self.assertEqual(s.gap_db, 0)
+        self.assertEqual(s.other_band_dbm, -45)
+        self.assertEqual(hm.point_value(hm.LayerSpec(hm.STICKY), p), 0)
+        # a same-band radio still flags, even with a stronger other-band one around
+        p = point([reading(A, -75), b24, reading(C, -60)], link(bssid=A, rssi=-75))
+        s = self.sticky(p)
+        self.assertEqual((s.state, s.best_bssid, s.gap_db), (sa.FLAGGED, C, 15))
+
+    def test_unknown_band_of_the_connected_radio_is_uncertain(self):
+        unk = sm.Reading(A, "Corp", -75, None, "unknown")
+        p = point([unk, reading(B, -60)], link(bssid=A, rssi=-75))
+        self.assertEqual(self.sticky(p).state, sa.UNCERTAIN)
+
+    def test_an_estimated_connection_signal_never_decides_a_flag(self):
+        # the link says -90 (estimated); the scan heard the connected radio at -65
+        p = point(
+            [reading(A, -65), reading(B, -60)],
+            link(bssid=A, rssi=-90, rssi_estimated=True),
+        )
+        s = self.sticky(p)
+        self.assertEqual((s.state, s.connected_dbm), (sa.OK, -65))
+        # and a connected radio that was not heard is never judged on the estimate
+        p = point([reading(B, -40)], link(bssid=A, rssi=-90, rssi_estimated=True))
+        self.assertEqual(self.sticky(p).state, sa.UNCERTAIN)
 
     def test_other_ssids_never_count(self):
         p = point([reading(A, -75), reading(B, -50, ssid="Guest")], link(bssid=A, rssi=-75))
@@ -341,13 +376,37 @@ class LayerTests(unittest.TestCase):
         dead = point([], link(), latency=sm.Latency(5, 5, None, None))
         none = point([], link())
         self.assertEqual(hm.point_value(spec, fine), 12.0)
-        self.assertEqual(hm.point_value(spec, part), 40.0)
-        self.assertEqual(hm.point_value(spec, dead), hm.LATENCY_FAILED_MS)
+        # any failed connect puts the point in the degraded class, whatever its median
+        self.assertEqual(hm.point_value(spec, part), hm.LATENCY_DEGRADED_MS)
+        self.assertEqual(hm.point_value(spec, dead), hm.LATENCY_DEGRADED_MS)
         self.assertTrue(math.isnan(hm.point_value(spec, none)))
-        self.assertEqual(hm.format_value(spec, hm.LATENCY_FAILED_MS), "no connect succeeded")
+        self.assertIn("failures", hm.format_value(spec, hm.LATENCY_DEGRADED_MS))
         self.assertEqual(hm.format_value(spec, 12.0), "12 ms")
+        self.assertEqual(hm.band_index(spec, hm.point_value(spec, part)), hm.N_BANDS - 1)
+        self.assertEqual(hm.band_index(spec, hm.point_value(spec, fine)), 0)
         self.assertFalse(hm.higher_is_better(spec))
         self.assertEqual(hm.worse(spec, 10.0, 80.0), 80.0)
+
+    def test_a_real_slow_median_is_a_number_not_a_failure(self):
+        spec = hm.LayerSpec(hm.LATENCY)
+        slow = point([], link(), latency=sm.Latency(5, 0, 6000.0, 7000.0))
+        self.assertEqual(hm.point_value(spec, slow), 6000.0)
+        self.assertEqual(hm.format_value(spec, 6000.0), "6000 ms")
+        self.assertLess(6000.0, hm.LATENCY_DEGRADED_MS)
+        self.assertLessEqual(sm.MAX_LATENCY_MS, 10_000.0)
+        self.assertGreater(hm.LATENCY_DEGRADED_MS, sm.MAX_LATENCY_MS)
+
+    def test_failures_win_in_a_cell_and_in_the_blend(self):
+        spec = hm.LayerSpec(hm.LATENCY)
+        good = point([], link(), latency=sm.Latency(5, 0, 10.0, 12.0), x=10, y=10)
+        part = point([], link(), latency=sm.Latency(5, 4, 10.0, 11.0), x=10.4, y=10)
+        grid = hm.compute_grid(200, 40, 10.0, [good, part], spec, 3.0)
+        self.assertEqual(grid.value_at(10, 10), hm.LATENCY_DEGRADED_MS)
+        far = point([], link(), latency=sm.Latency(5, 0, 10.0, 12.0), x=30, y=10)
+        grid = hm.compute_grid(200, 40, 10.0, [part, far], spec, 20.0)
+        between = grid.value_at(20, 10)
+        self.assertGreater(between, sm.MAX_LATENCY_MS, "a blend never reads as a real time")
+        self.assertIn("failures", hm.format_value(spec, between))
 
     def test_sticky_layer_values(self):
         spec = hm.LayerSpec(hm.STICKY, gap_db=10.0)
@@ -438,6 +497,19 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(sm_.latency_partial, (1,))
         self.assertEqual(sm_.latency_dead, ())
 
+    def test_other_band_and_estimated_points_are_listed(self):
+        s = sm.blank_survey()
+        b24 = sm.Reading(B, "Corp", -45, 6, "2.4 GHz")
+        s.add_point(point([reading(A, -75), b24], link(bssid=A, rssi=-75), x=40, y=40))
+        s.add_point(point([reading(A, -60)], link(bssid=A, rssi=-60, rssi_estimated=True)))
+        out = sa.summarize(s)
+        self.assertEqual(out.other_band, (1,))
+        self.assertEqual(out.connected_estimated, (2,))
+        text = "\n".join(sa.describe(out, str, str))
+        self.assertIn("another band", text)
+        self.assertIn("Estimated by Windows from the link quality, not measured, at: 2.", text)
+        self.assertIn("same band", text)
+
     def test_no_active_data_has_no_findings(self):
         s = sm.blank_survey()
         s.add_point(point([reading(A, -60)]))
@@ -519,10 +591,22 @@ class FileTests(unittest.TestCase):
         self.assertEqual(back.sticky_gap_db, sm.STICKY_DEFAULT_GAP_DB)
 
     def test_older_schema_may_not_carry_new_fields(self):
-        doc = json.loads(sf.dumps(self.survey()))
-        doc["schema"] = 4
-        with self.assertRaises(sf.SurveyFileError):
-            sf.loads(json.dumps(doc))
+        # each field is tested alone, so each guard must bite by itself
+        base = json.loads(sf.dumps(self.survey()))
+        base["schema"] = 4
+        only_points = {k: v for k, v in base.items() if k != "sticky_gap_db"}
+        only_root = json.loads(json.dumps(base))
+        for p in only_root["points"]:
+            p.pop("active", None)
+        self.assertTrue(any("active" in p for p in only_points["points"]))
+        self.assertIn("sticky_gap_db", only_root)
+        for name, doc in (("a point's active data", only_points), ("sticky_gap_db", only_root)):
+            with self.subTest(name), self.assertRaises(sf.SurveyFileError):
+                sf.loads(json.dumps(doc))
+        clean = json.loads(json.dumps(only_points))
+        for p in clean["points"]:
+            p.pop("active", None)
+        sf.loads(json.dumps(clean))  # and with neither, schema 4 opens
 
     def test_newer_schema_refused(self):
         doc = json.loads(sf.dumps(self.survey()))
@@ -569,6 +653,9 @@ class FileTests(unittest.TestCase):
             "latency failed > attempts": lambda d: a(d)["latency"].update(failed=9),
             "latency attempts 0": lambda d: a(d)["latency"].update(attempts=0),
             "latency too many attempts": lambda d: a(d)["latency"].update(attempts=999),
+            "latency median above the hard timeout": lambda d: a(d)["latency"].update(
+                median_ms=10_001.0, worst_ms=10_001.0
+            ),
             "latency nan": lambda d: a(d)["latency"].update(median_ms=float("nan")),
             "latency negative": lambda d: a(d)["latency"].update(median_ms=-1),
             "latency worst below median": lambda d: a(d)["latency"].update(worst_ms=1.0),

@@ -99,7 +99,7 @@ PLAN_UNDO_LIMIT = 500  # planning edits remembered for undo
 STICKY_DEFAULT_GAP_DB = 10.0  # the strongest radio of the same SSID must beat the connected
 MIN_STICKY_GAP_DB, MAX_STICKY_GAP_DB = 1.0, 40.0  # one by at least this many dB to be flagged
 MAX_LATENCY_ATTEMPTS = 20
-MAX_LATENCY_MS = 600_000.0
+MAX_LATENCY_MS = 10_000.0  # a connect slower than the hard timeout (at most 10 s) is a failure
 _BSSID_RE = re.compile(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}")
 
 
