@@ -141,6 +141,7 @@ class ActiveSummary:
     sticky: tuple[StickyPoint, ...]
     sticky_ok: int
     sticky_uncertain: tuple[int, ...]
+    networks: tuple[tuple[str, int], ...]  # (network name, points connected to it at the start)
     latency_points: int
     latency_slowest: tuple[float, int] | None  # (median ms, point number)
     latency_partial: tuple[int, ...]  # some connects failed
@@ -175,6 +176,7 @@ def summarize(survey: sm.Survey) -> ActiveSummary:
     partial: list[int] = []
     dead: list[int] = []
     ssids: set[str] = set()
+    on_network: dict[str, int] = {}
     measured = 0
     for n, p in enumerate(survey.points, start=1):
         a = p.active
@@ -185,6 +187,8 @@ def summarize(survey: sm.Survey) -> ActiveSummary:
         for link in (a.start, a.end):
             if link.ssid:
                 ssids.add(link.ssid)
+        if a.start.connected:
+            on_network[a.start.ssid] = on_network.get(a.start.ssid, 0) + 1
         if not a.start.connected and not a.end.connected:
             not_conn.append(n)
         if a.dropped:
@@ -233,6 +237,7 @@ def summarize(survey: sm.Survey) -> ActiveSummary:
         sticky=tuple(sticky),
         sticky_ok=ok,
         sticky_uncertain=tuple(uncertain),
+        networks=tuple(sorted(on_network.items(), key=lambda kv: (-kv[1], kv[0]))),
         latency_points=len(lat) + len(dead),
         latency_slowest=slow,
         latency_partial=tuple(partial),
@@ -269,6 +274,13 @@ def describe(
         )
     else:
         lines.append("  No point was connected at both its start and its end.")
+    if s.networks:
+        shown = ", ".join(
+            f"{ssid(name) if name else '(hidden or unknown)'} ({_points(n)})"
+            for name, n in s.networks[:MAX_LISTED]
+        )
+        more = len(s.networks) - MAX_LISTED
+        lines.append(f"  Connected to: {shown}{f' and {more} more' if more > 0 else ''}.")
     if s.not_connected:
         lines.append(f"  Not connected at: {_list(s.not_connected)}.")
     if s.dropped:

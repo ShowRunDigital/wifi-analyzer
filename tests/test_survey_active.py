@@ -463,6 +463,14 @@ class SummaryTests(unittest.TestCase):
         self.assertIn("10 dB", text)
         self.assertIn("project", text)
 
+    def test_connected_networks_are_listed_with_their_point_counts_and_masked(self):
+        out = sa.summarize(self.survey())
+        self.assertEqual(out.networks, (("Corp", 4),))
+        plain = "\n".join(sa.describe(out, lambda x: x, lambda x: x))
+        self.assertIn("Connected to: Corp (4 points).", plain)
+        masked = "\n".join(sa.describe(out, lambda _x: "SSID 1", lambda _x: "xx"))
+        self.assertIn("Connected to: SSID 1 (4 points).", masked)
+
     def test_ssids_listed_for_masking(self):
         out = sa.summarize(self.survey())
         self.assertIn("Corp", out.ssids)
