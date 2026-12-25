@@ -876,12 +876,14 @@ class BigSurveyTests(TabCase):
             timer.setInterval(20)
             timer.timeout.connect(tick)
             timer.start()
+            t0 = time.monotonic()
             try:
                 with tempfile.TemporaryDirectory(prefix="wf-survey-15-") as d:
                     png = Path(d) / "big.png"
                     self.assertTrue(tab.export_png(png))
                     self.assertFalse(QImage(str(png)).isNull())
             finally:
+                t1 = time.monotonic()
                 timer.stop()
                 release.set()  # never leave the worker held
         self.assertTrue(
@@ -891,6 +893,10 @@ class BigSurveyTests(TabCase):
         self.assertTrue(any("saved when the heatmap" in s for s in said), said)
         self.assertIsNotNone(tab.view.grid)
         self.assertIn("Saved big.png", tab.message.text())
+        # Backstop over the whole call (held phase, real calculation, PNG drawing), start and
+        # end included: a long stall of the UI thread anywhere fails, whatever the machine.
+        gaps = [b - a for a, b in zip([t0, *ticks], [*ticks, t1], strict=True)]
+        self.assertLess(max(gaps), 3.0, f"the UI thread was blocked for {max(gaps):.2f} s")
 
     def held_calculation(self):
         """A heatmap worker that never finishes by itself: it waits until it is told to stop.
