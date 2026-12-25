@@ -41,7 +41,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import analysis as an
-from . import export, report, survey_aps, theme
+from . import export, report, survey_active, survey_aps, theme
 from . import heatmap as hm
 from . import survey_compare as sc
 from . import survey_model as sm
@@ -116,6 +116,23 @@ def findings_text(a: an.Analysis) -> str:
             f"{n}. {f.title}\n   {f.detail}\n   Where: {f.where}\n   Next step: {f.next_step}"
         )
     return "\n\n".join(parts)
+
+
+def active_text(a: an.Analysis, names: dict[str, str] | None = None) -> str:
+    """The active measurements, separate from the requirement results. Not masked: the screen
+    shows the user's own survey (the report is where masking applies)."""
+    names = a.snapshot.ap_names if names is None else names
+
+    def where(bssid: str) -> str:
+        name = names.get(bssid)
+        return f"{name} ({bssid})" if name else bssid
+
+    if a.active is None or not a.active.has_data:
+        return (
+            "No active data in this survey: nothing was measured for the connection, the "
+            "latency or the weaker-AP check (an older file, or no connection data was kept)."
+        )
+    return "\n".join(survey_active.describe(a.active, lambda x: x, where))
 
 
 class ResultsPanel(QWidget):
@@ -281,6 +298,13 @@ class ResultsPanel(QWidget):
         split.setStretchFactor(1, 3)
         self.split = split
         self.tabs.addTab(split, "Results and findings")
+        self.active = QPlainTextEdit()
+        self.active.setReadOnly(True)
+        self.active.setPlaceholderText(
+            "Active measurements appear here when the results are ready."
+        )
+        self.active.setAccessibleName("Active measurements")
+        self.tabs.addTab(self.active, "Active tests")
         self.inventory = QTableWidget(0, 9)
         self.inventory.setHorizontalHeaderLabels(
             [
@@ -416,6 +440,7 @@ class ResultsPanel(QWidget):
         self.checks.setFixedHeight(self.checks.horizontalHeader().height() + 4)
         self.area_note.setText("")
         self.findings.setPlainText("")
+        self.active.setPlainText("")
         self.inventory.setRowCount(0)
 
     def _on_profile(self) -> None:
@@ -634,6 +659,7 @@ class ResultsPanel(QWidget):
         else:
             self.area_note.setText("")
         self.findings.setPlainText(findings_text(a))
+        self.active.setPlainText(active_text(a))
         self._give_table_room()
         QTimer.singleShot(0, self._give_table_room)  # again once the layout has settled
         self.inventory.setRowCount(len(a.inventory))

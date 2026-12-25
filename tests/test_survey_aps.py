@@ -221,8 +221,10 @@ class FileTests(unittest.TestCase):
             d = self.doc()
             d["schema"] = schema
             del d["ap_positions"]
-            for key in ("walls", "virtual_aps", "wall_losses", "exponent_n"):
-                del d[key]  # the planning fields came with schema 4
+            for key in ("walls", "virtual_aps", "wall_losses", "exponent_n", "sticky_gap_db"):
+                del d[key]  # the planning fields came with schema 4, the active ones with 5
+            for p in d["points"]:
+                p.pop("active", None)
             if schema == 1:
                 del d["requirement"], d["ap_names"]
             s = sf.survey_from_doc(d)

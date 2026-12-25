@@ -23,8 +23,9 @@ from . import parse
 from . import survey_model as sm
 
 FORMAT = "wfsurvey"
-SCHEMA = 4  # 2 (0.4.0) adds "requirement", "ap_names"; 3 (0.5.0) adds "ap_positions";
-# 4 (0.6.0) adds the planning fields "walls", "virtual_aps", "wall_losses", "exponent_n"; older open
+SCHEMA = 5  # 2 (0.4.0) adds "requirement", "ap_names"; 3 (0.5.0) adds "ap_positions";
+# 4 (0.6.0) adds the planning fields "walls", "virtual_aps", "wall_losses", "exponent_n";
+# 5 (0.8.0) adds each point's "active" (connection and latency) and "sticky_gap_db"; older open
 EXTENSION = ".wfsurvey"
 
 MAX_FILE_BYTES = 64 * 1024 * 1024
@@ -33,6 +34,7 @@ MAX_POINTS = 5000
 MAX_READINGS_PER_POINT = 512
 MAX_TOTAL_READINGS = 400_000
 MAX_EPOCH = 4_102_444_800.0  # year 2100
+MAX_RATE_KBPS = 2**32 - 1  # Windows keeps a link rate in 32 bits (its unit is not verified)
 
 _BSSID = re.compile(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}")
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -147,8 +149,78 @@ def _reading(raw: Any) -> sm.Reading:
     )
 
 
-def _point(raw: Any, plan: sm.Plan) -> sm.Point:
-    doc = _obj(raw, "A point", ("x", "y", "time", "readings"), ("ignored_old", "age_unknown"))
+def _bool(value: Any, what: str) -> bool:
+    if not isinstance(value, bool):
+        _fail(f"{what} must be true or false.")
+    return value
+
+
+def _link(raw: Any) -> sm.Link:
+    if not isinstance(raw, dict):
+        _fail("A connection record must be an object.")
+    connected = _bool(raw.get("connected"), "A connection's state")
+    if not connected:  # not connected is recorded as such: no name, address or value
+        doc = _obj(raw, "A connection record", ("time", "connected"))
+        return sm.Link(_num(doc["time"], "A connection's time", 0.0, MAX_EPOCH), False)
+    doc = _obj(
+        raw,
+        "A connection record",
+        ("time", "connected", "ssid", "bssid", "rssi_dbm", "rssi_estimated"),
+        ("rx_kbps", "tx_kbps"),
+    )
+    bssid = doc["bssid"]
+    if not isinstance(bssid, str) or not _BSSID.fullmatch(bssid):
+        _fail("A connected BSSID must look like 02:00:00:00:00:0a.")
+    rssi = doc["rssi_dbm"]
+    if rssi is not None:
+        rssi = _int(rssi, "A connected signal", sm.MIN_RSSI, sm.MAX_RSSI)
+    rates = []
+    for key in ("rx_kbps", "tx_kbps"):
+        v = doc.get(key)
+        rates.append(None if v is None else _int(v, "A link rate", 0, MAX_RATE_KBPS))
+    return sm.Link(
+        time=_num(doc["time"], "A connection's time", 0.0, MAX_EPOCH),
+        connected=True,
+        ssid=_text(doc["ssid"], "A connected network name", sm.MAX_SSID_CHARS),
+        bssid=bssid,
+        rssi_dbm=rssi,
+        rssi_estimated=_bool(doc["rssi_estimated"], "The estimated-signal flag"),
+        rx_kbps=rates[0],
+        tx_kbps=rates[1],
+    )
+
+
+def _latency(raw: Any) -> sm.Latency:
+    doc = _obj(raw, "A latency result", ("attempts", "failed", "median_ms", "worst_ms"))
+    attempts = _int(doc["attempts"], "The latency attempts", 1, sm.MAX_LATENCY_ATTEMPTS)
+    failed = _int(doc["failed"], "The failed attempts", 0, attempts)
+    if failed == attempts:
+        if doc["median_ms"] is not None or doc["worst_ms"] is not None:
+            _fail("A latency result where every attempt failed has no times.")
+        return sm.Latency(attempts, failed, None, None)
+    if doc["median_ms"] is None or doc["worst_ms"] is None:
+        _fail("A latency result with a success needs its times.")
+    median = _num(doc["median_ms"], "A median latency", 0.0, sm.MAX_LATENCY_MS)
+    worst = _num(doc["worst_ms"], "A worst latency", 0.0, sm.MAX_LATENCY_MS)
+    if worst < median:
+        _fail("A worst latency cannot be below the median.")
+    return sm.Latency(attempts, failed, median, worst)
+
+
+def _active(raw: Any) -> sm.Active:
+    doc = _obj(raw, "The active data of a point", ("start", "end"), ("latency",))
+    latency = doc.get("latency")
+    return sm.Active(
+        _link(doc["start"]), _link(doc["end"]), None if latency is None else _latency(latency)
+    )
+
+
+def _point(raw: Any, plan: sm.Plan, schema: int) -> sm.Point:
+    doc = _obj(
+        raw, "A point", ("x", "y", "time", "readings"), ("ignored_old", "age_unknown", "active")
+    )
+    if schema < 5 and "active" in doc:
+        _fail("The file has fields that its schema version does not have.")
     readings = doc["readings"]
     if not isinstance(readings, list) or len(readings) > MAX_READINGS_PER_POINT:
         _fail(f"A point can hold at most {MAX_READINGS_PER_POINT} readings.")
@@ -159,6 +231,7 @@ def _point(raw: Any, plan: sm.Plan) -> sm.Point:
         readings=tuple(_reading(r) for r in readings),
         ignored_old=_int(doc.get("ignored_old", 0), "An ignored-entry count", 0, 100_000),
         age_unknown=_int(doc.get("age_unknown", 0), "An unknown-age count", 0, 100_000),
+        active=_active(doc["active"]) if "active" in doc else None,
     )
 
 
@@ -306,6 +379,7 @@ def survey_from_doc(doc: Any) -> sm.Survey:
             "virtual_aps",
             "wall_losses",
             "exponent_n",
+            "sticky_gap_db",
         ),
     )
     if root["format"] != FORMAT:
@@ -326,11 +400,13 @@ def survey_from_doc(doc: Any) -> sm.Survey:
         _fail("The file has fields that its schema version does not have.")
     if schema < 4 and any(k in root for k in ("walls", "virtual_aps", "wall_losses", "exponent_n")):
         _fail("The file has fields that its schema version does not have.")
+    if schema < 5 and "sticky_gap_db" in root:
+        _fail("The file has fields that its schema version does not have.")
     plan = _plan(root["plan"])
     points_raw = root["points"]
     if not isinstance(points_raw, list) or len(points_raw) > MAX_POINTS:
         _fail(f"A survey can hold at most {MAX_POINTS} points.")
-    points = [_point(p, plan) for p in points_raw]
+    points = [_point(p, plan, schema) for p in points_raw]
     if sum(len(p.readings) for p in points) > MAX_TOTAL_READINGS:
         _fail("The survey holds too many readings.")
     level = _int(
@@ -364,6 +440,12 @@ def survey_from_doc(doc: Any) -> sm.Survey:
         virtual_aps=_virtual_aps(root.get("virtual_aps", []), plan),
         wall_losses=_wall_losses(root.get("wall_losses", {})),
         exponent_n=_exponent(root.get("exponent_n", sm.PREDICT_N_DEFAULT)),
+        sticky_gap_db=_num(
+            root.get("sticky_gap_db", sm.STICKY_DEFAULT_GAP_DB),
+            "The weaker-AP threshold",
+            sm.MIN_STICKY_GAP_DB,
+            sm.MAX_STICKY_GAP_DB,
+        ),
     )
     survey.mark_clean()
     return survey
@@ -401,6 +483,57 @@ def _wall_doc(w: sm.Wall) -> dict[str, Any]:
     }
     if w.material == sm.MATERIAL_CUSTOM:
         doc["loss_db"] = w.loss_db
+    return doc
+
+
+def _link_doc(k: sm.Link) -> dict[str, Any]:
+    if not k.connected:
+        return {"time": k.time, "connected": False}
+    doc: dict[str, Any] = {
+        "time": k.time,
+        "connected": True,
+        "ssid": k.ssid,
+        "bssid": k.bssid,
+        "rssi_dbm": k.rssi_dbm,
+        "rssi_estimated": k.rssi_estimated,
+    }
+    if k.rx_kbps is not None:
+        doc["rx_kbps"] = k.rx_kbps
+    if k.tx_kbps is not None:
+        doc["tx_kbps"] = k.tx_kbps
+    return doc
+
+
+def _point_doc(p: sm.Point) -> dict[str, Any]:
+    doc: dict[str, Any] = {
+        "x": p.x,
+        "y": p.y,
+        "time": p.time,
+        "ignored_old": p.ignored_old,
+        "age_unknown": p.age_unknown,
+        "readings": [
+            {
+                "bssid": r.bssid,
+                "ssid": r.ssid,
+                "rssi_dbm": r.rssi_dbm,
+                "channel": r.channel,
+                "band": r.band,
+            }
+            for r in p.readings
+        ],
+    }
+    a = p.active
+    if a is not None:
+        active: dict[str, Any] = {"start": _link_doc(a.start), "end": _link_doc(a.end)}
+        if a.latency is not None:
+            lat = a.latency
+            active["latency"] = {
+                "attempts": lat.attempts,
+                "failed": lat.failed,
+                "median_ms": lat.median_ms,
+                "worst_ms": lat.worst_ms,
+            }
+        doc["active"] = active
     return doc
 
 
@@ -446,26 +579,8 @@ def survey_to_doc(survey: sm.Survey) -> dict[str, Any]:
         "virtual_aps": [_ap_doc(a) for a in survey.virtual_aps],
         "wall_losses": dict(survey.wall_losses),
         "exponent_n": survey.exponent_n,
-        "points": [
-            {
-                "x": p.x,
-                "y": p.y,
-                "time": p.time,
-                "ignored_old": p.ignored_old,
-                "age_unknown": p.age_unknown,
-                "readings": [
-                    {
-                        "bssid": r.bssid,
-                        "ssid": r.ssid,
-                        "rssi_dbm": r.rssi_dbm,
-                        "channel": r.channel,
-                        "band": r.band,
-                    }
-                    for r in p.readings
-                ],
-            }
-            for p in survey.points
-        ],
+        "sticky_gap_db": survey.sticky_gap_db,
+        "points": [_point_doc(p) for p in survey.points],
     }
 
 

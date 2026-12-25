@@ -10,10 +10,11 @@ from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
+from . import survey_active
 from .analysis import ApEntry
 from .monitor import ConnectionSample
 from .parse import BssRecord
-from .survey_model import Survey
+from .survey_model import Point, Survey
 
 _FORMULA_START = set("=+-@\t\r\n")
 
@@ -60,6 +61,22 @@ POINTS_HEADER = [
     "rssi_dbm",
     "channel",
     "band",
+    "active_measured",
+    "link_connected",
+    "link_ssid",
+    "link_bssid",
+    "link_rssi_dbm",
+    "link_rssi_estimated",
+    "link_rx_rate_kbps_unit_unverified",
+    "link_tx_rate_kbps_unit_unverified",
+    "roamed",
+    "dropped",
+    "latency_attempts",
+    "latency_failed",
+    "latency_median_ms",
+    "latency_worst_ms",
+    "weaker_ap_state",
+    "weaker_ap_gap_db",
 ]
 
 INVENTORY_HEADER = [
@@ -165,9 +182,44 @@ def history_to_csv(path: Path | str, rows: Iterable[tuple[ConnectionSample, str]
     _write_csv(path, HISTORY_HEADER, out)
 
 
+def _yes(flag: bool) -> str:
+    return "yes" if flag else "no"
+
+
+def _active_cells(point: Point, gap_db: float) -> list[str]:
+    """The active columns of a point. A point without active data has "no" in the first column
+    and blanks after it: not measured is blank, never a value. A target is never exported."""
+    a = point.active
+    if a is None:
+        return ["no", *[""] * 14]
+    # the link at the start of the point; not connected leaves the name, address and signal blank
+    k = a.start
+    lat = a.latency
+    st = survey_active.sticky_at(point, gap_db)
+    return [
+        "yes",
+        _yes(k.connected),
+        csv_safe(k.ssid),
+        csv_safe(k.bssid or ""),
+        _num(k.rssi_dbm),
+        "" if not k.connected else _yes(k.rssi_estimated),
+        _num(k.rx_kbps),
+        _num(k.tx_kbps),
+        _yes(a.roamed),
+        _yes(a.dropped),
+        "" if lat is None else str(lat.attempts),
+        "" if lat is None else str(lat.failed),
+        "" if lat is None or lat.median_ms is None else f"{lat.median_ms:g}",
+        "" if lat is None or lat.worst_ms is None else f"{lat.worst_ms:g}",
+        st.state,
+        "" if st.gap_db is None else f"{st.gap_db:g}",
+    ]
+
+
 def points_to_csv(path: Path | str, survey: Survey) -> None:
     """One row per access point heard at each survey point; a point that heard nothing keeps
-    one row with the network columns blank. Positions in metres are blank without a scale."""
+    one row with the network columns blank. Positions in metres are blank without a scale.
+    The active columns repeat on every row of a point (see _active_cells)."""
     ppm = survey.scale.px_per_m
     rows: list[list[str]] = []
     for n, p in enumerate(survey.points, start=1):
@@ -181,12 +233,13 @@ def points_to_csv(path: Path | str, survey: Survey) -> None:
             str(p.ignored_old),
             str(p.age_unknown),
         ]
+        tail = _active_cells(p, survey.sticky_gap_db)
         if not p.readings:
-            rows.append([*head, "", "", "", "", ""])
+            rows.append([*head, "", "", "", "", "", *tail])
         for r in p.readings:
             rows.append(
                 [*head, csv_safe(r.ssid), csv_safe(r.bssid), str(r.rssi_dbm), _num(r.channel)]
-                + [csv_safe(r.band)]
+                + [csv_safe(r.band), *tail]
             )
     _write_csv(path, POINTS_HEADER, rows)
 

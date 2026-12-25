@@ -24,7 +24,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 from . import heatmap as hm
-from . import parse, survey_aps
+from . import parse, survey_active, survey_aps
 from . import survey_model as sm
 from .survey_aps import ApPosition
 
@@ -104,6 +104,9 @@ class Analysis:
     grids: dict[str, hm.HeatGrid | None]
     values: dict[str, list[float]]  # per point, for the rings on the maps
     positions: tuple[ApPosition, ...] = ()  # estimated or hand-placed AP positions (survey_aps)
+    # What the laptop experienced (connection, latency, weaker AP). Kept apart from the checks
+    # and findings above: nothing here changes a verdict.
+    active: survey_active.ActiveSummary | None = None
 
 
 def survey_token(survey: sm.Survey, requirement: sm.Requirement | None = None) -> tuple:
@@ -118,6 +121,7 @@ def survey_token(survey: sm.Survey, requirement: sm.Requirement | None = None) -
         req,
         tuple(sorted(survey.ap_names.items())),
         tuple(sorted(survey.ap_positions.items())),
+        survey.sticky_gap_db,
     )
 
 
@@ -131,6 +135,7 @@ def snapshot_of(survey: sm.Survey, requirement: sm.Requirement | None = None) ->
         requirement=requirement or survey.requirement,
         ap_names=dict(survey.ap_names),
         ap_positions=dict(survey.ap_positions),
+        sticky_gap_db=survey.sticky_gap_db,
     )
 
 
@@ -571,4 +576,5 @@ def analyse(
         grids=grids,
         values=values,
         positions=survey_aps.positions(snap, inv),
+        active=survey_active.summarize(snap),
     )
