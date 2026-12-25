@@ -681,6 +681,20 @@ class ReportTests(PlanCase):
         for secret in ("Secret-Boardroom", "Demo AP", "02:00:5e", "Corp-Staff", "Planned AP"):
             self.assertNotIn(secret, text, secret)
 
+    def test_the_pdf_lists_every_per_point_error_with_nothing_cut(self):
+        tab = self.make(syn.demo_survey(), planning=False)
+        ok, cap = self.pdf(tab)
+        self.assertTrue(ok)
+        walk = tab.planner.result.walk
+        self.assertEqual(len({e.point for e in walk.entries}), 51)
+        self.assertGreater(len(walk.entries), 51)  # several virtual APs meet at some points
+        need: dict[str, int] = {}
+        for e in walk.entries:
+            need[f"{e.error_db:+.1f} dB"] = need.get(f"{e.error_db:+.1f} dB", 0) + 1
+        for text, count in need.items():
+            self.assertGreaterEqual(cap.count(text), count, text)
+        self.assertTrue(any(f"All {len(walk.entries)} errors" in t for t in cap))
+
     def test_a_masked_report_never_draws_a_virtual_ap_name_into_the_map_picture(self):
         s = syn.demo_survey()
         s.virtual_aps[0] = replace(s.virtual_aps[0], name="Secret-Boardroom")

@@ -346,8 +346,14 @@ coverage (planning)" section only when the survey has a scale and at least one v
   radios of the AP inventory, grouped by the same assumption as everywhere else, so two radios
   that assumption cannot tell apart are one). Each point that heard the radio then shows the
   signed error, **predicted minus measured** (plus means the prediction was too optimistic),
-  as a small ring on the map and in a list, with a summary (mean, typical size, RMS, range).
-  A point that did not hear the radio is not counted and no error is made up for it. The
+  in a list, with a summary (mean, typical size, RMS, range), and on the map as a mark for
+  the largest error at that point: a grey circle within 2 dB, a triangle pointing up (too
+  high, orange) or down (too low, purple), hollow for 3 to 5 dB and filled for 6 dB or more
+  (whole dB; the legend has the key). The number is printed beside a mark only where it
+  plainly belongs to that mark and no other; the map says how many are not printed, the
+  hover readout gives every error at a point and the PDF report lists them all. A point that
+  heard no matched radio is a dotted circle with a cross (no value, never a zero). A point
+  that did not hear the radio is not counted and no error is made up for it. The
   summary describes **only that walk and those radios**; it is never presented as an accuracy
   figure for other places, bands or walls, and says so when it rests on fewer than 10 points.
 - **Calculated off the UI thread.** Every edit drops the old prediction at once and starts a

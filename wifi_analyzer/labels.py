@@ -4,12 +4,14 @@ Pure Python, no Qt: rectangles in screen pixels.
 The rule is the same for every label: try the same fixed list of places around its marker,
 nearest first (right, left, above, below, then the four corners, then the same again one
 line farther out), and take the first place that is inside the map and touches no other label
-and nothing that must stay visible. When no place is free the one that hides the least wins,
-so a label is never dropped (the labels are what an exported picture has to keep).
+and nothing that must stay visible. A label may instead bring its own short list of places
+(an error number: only the places where it plainly belongs to its ring, see `owns`). When no
+place is free the caller chooses: the place that hides the least, or none.
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 EPS = 1e-6  # px squared: smaller areas are rounding, not overlap
@@ -61,11 +63,16 @@ class Item:
     h: float
     # other centres the label may hang from (a long wall: along it), tried after the first
     also: tuple[tuple[float, float], ...] = ()
+    # the only places this label may take, nearest first (None: the usual places)
+    places: tuple[Box, ...] | None = None
 
 
 def candidate_rings(item: Item, gap: float = 3.0) -> list[list[Box]]:
     """The places tried for a label, nearest first, in three rings: every centre in turn at the
-    nearest distance, then every centre again one and two lines farther out."""
+    nearest distance, then every centre again one and two lines farther out. A label with its
+    own places has those only."""
+    if item.places is not None:
+        return [list(item.places)]
     rings: list[list[Box]] = []
     for extra in (0.0, item.h + gap, 2 * (item.h + gap)):
         out: list[Box] = []
@@ -108,7 +115,6 @@ class _Index:
 
     def __init__(self) -> None:
         self._cells: dict[tuple[int, int], list[Box]] = {}
-        self._weight: dict[int, float] = {}
         self.tests = 0  # how many boxes have been compared so far
 
     def _keys(self, b: Box) -> list[tuple[int, int]]:
@@ -117,9 +123,7 @@ class _Index:
         y0, y1 = int(b.y // c), int(b.bottom // c)
         return [(x, y) for x in range(x0, x1 + 1) for y in range(y0, y1 + 1)]
 
-    def add(self, b: Box, weight: float = 1.0) -> None:
-        if weight != 1.0:
-            self._weight[id(b)] = weight
+    def add(self, b: Box) -> None:
         for k in self._keys(b):
             self._cells.setdefault(k, []).append(b)
 
@@ -132,8 +136,45 @@ class _Index:
                 if id(b) not in seen:
                     seen.add(id(b))
                     self.tests += 1
-                    total += box.overlap_area(b) * self._weight.get(id(b), 1.0)
+                    total += box.overlap_area(b)
         return total
+
+
+class Placer:
+    """Places labels one at a time among everything that must stay visible (`fixed`) and the
+    labels placed so far; earlier labels have the better places."""
+
+    def __init__(self, bounds: Box, fixed: list[Box]) -> None:
+        self.bounds = bounds
+        self._index = _Index()
+        for b in fixed:
+            self._index.add(b)
+
+    def put(self, item: Item, gap: float = 3.0, drop: bool = False) -> Box | None:
+        """The first free place of the nearest ring that has one. With none free: None with
+        `drop` (the caller says it some other way), else the place that hides least. An item
+        whose own list of places is empty gets None either way."""
+        rings = candidate_rings(item, gap)
+        if not any(rings):
+            return None
+        if self._index.tests > BUDGET:  # a map this crowded has no clear place to find
+            return None if drop else next(r[0] for r in rings if r)
+        best: Box | None = None
+        best_cost = math.inf
+        for ring in rings:
+            for box in ring:
+                cost = box.outside_area(self.bounds) * 4.0 + self._index.overlap(box)
+                if cost < best_cost:
+                    best, best_cost = box, cost
+                if cost == 0.0:
+                    break
+            if best_cost == 0.0:
+                break
+        assert best is not None
+        if drop and best_cost > 0.0:  # no free place
+            return None
+        self._index.add(best)
+        return best
 
 
 def place(
@@ -142,52 +183,71 @@ def place(
     fixed: list[Box],
     gap: float = 3.0,
     drop: bool = False,
-    soft: list[tuple[Box, float]] | None = None,
 ) -> list[Box | None]:
-    """One box per item, in the same order. `fixed` is everything that must stay visible
-    (markers, measured points, the scale bar); earlier items have the better places. With
-    `drop` an item that has no free place gets None (the caller says it some other way)
-    instead of the place that hides least. `soft` are boxes a label may cover if it must, each
-    with the cost of covering it (per unit area): among the free places the one that covers
-    the least of them is taken, so what is covered is what matters least."""
-    index = _Index()
-    for b in fixed:
-        index.add(b)
-    sidx = _Index()
-    for b, w in soft or ():
-        sidx.add(b, w)
-    placed: list[Box | None] = []
-    for item in items:
-        if index.tests > BUDGET:  # a map this crowded has no clear place to find
-            placed.append(None if drop else candidates(item, gap)[0])
-            continue
-        best: Box | None = None
-        best_cost = 0.0
-        for ring in candidate_rings(item, gap):
-            # within the nearest ring that has a free place, the free place that covers the
-            # least of the soft boxes (the first one, when none covers anything)
-            free_best: Box | None = None
-            free_cost = 0.0
-            for box in ring:
-                cost = box.outside_area(bounds) * 4.0 + index.overlap(box)
-                if cost == 0.0:
-                    covered = sidx.overlap(box) if soft else 0.0
-                    if free_best is None or covered < free_cost:
-                        free_best, free_cost = box, covered
-                    if covered == 0.0:
-                        break
-                elif best is None or cost < best_cost:
-                    best, best_cost = box, cost
-            if free_best is not None:
-                best = free_best
-                break
-        assert best is not None
-        if drop and index.overlap(best) + best.outside_area(bounds) > 0.0:  # no free place
-            placed.append(None)
-            continue
-        placed.append(best)
-        index.add(best)
-    return placed
+    """One box per item, in the same order (Placer.put for each in turn)."""
+    placer = Placer(bounds, fixed)
+    return [placer.put(item, gap, drop) for item in items]
+
+
+# --------------------------------------------------------------- which ring a number is of
+OWN_RATIO = 2.0  # every other ring at least this many times as far from the number as its own
+OWN_MARGIN = 6.0  # px at mark scale 1: and at least this much farther
+
+
+def distance(box: Box, x: float, y: float) -> float:
+    """From the nearest edge of `box` to a point (0 inside)."""
+    dx = max(box.x - x, 0.0, x - box.right)
+    dy = max(box.y - y, 0.0, y - box.bottom)
+    return math.hypot(dx, dy)
+
+
+def owns(
+    box: Box,
+    own: tuple[float, float],
+    others: list[tuple[float, float]],
+    margin: float = OWN_MARGIN,
+) -> bool:
+    """True when a number in `box` plainly belongs to the ring at `own`: every other ring is
+    at least OWN_RATIO times as far from the box, and `margin` farther, than its own."""
+    d = distance(box, *own)
+    need = max(OWN_RATIO * d, d + margin)
+    return all(distance(box, *o) >= need for o in others)
+
+
+class CentreIndex:
+    """Ring centres bucketed in a coarse grid, so `owns` looks only at the rings near a box.
+    Its work is bounded: past BUDGET distance tests it answers False (a number that cannot be
+    checked is not printed; the ring still shows its error)."""
+
+    CELL = 32.0
+    BUDGET = 60000
+
+    def __init__(self, centres: list[tuple[float, float]]) -> None:
+        self.centres = centres
+        self._cells: dict[tuple[int, int], list[int]] = {}
+        for k, (x, y) in enumerate(centres):
+            self._cells.setdefault((int(x // self.CELL), int(y // self.CELL)), []).append(k)
+        self.tests = 0
+
+    def owns(self, box: Box, k: int, margin: float = OWN_MARGIN) -> bool:
+        """`owns` for the ring numbered `k`, against every other ring."""
+        if self.tests > self.BUDGET:
+            return False
+        own = self.centres[k]
+        d = distance(box, *own)
+        need = max(OWN_RATIO * d, d + margin)
+        c = self.CELL  # a ring closer than `need` lies in a cell this reach overlaps
+        x0, x1 = int((box.x - need) // c), int((box.right + need) // c)
+        y0, y1 = int((box.y - need) // c), int((box.bottom + need) // c)
+        for cx in range(x0, x1 + 1):
+            for cy in range(y0, y1 + 1):
+                for j in self._cells.get((cx, cy), ()):
+                    if j == k:
+                        continue
+                    self.tests += 1
+                    if distance(box, *self.centres[j]) < need:
+                        return False
+        return True
 
 
 def overlapping_pairs(boxes: list[Box]) -> list[tuple[int, int]]:

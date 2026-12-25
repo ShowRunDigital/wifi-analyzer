@@ -883,13 +883,10 @@ class SurveyView(QWidget):
                     found.append(
                         (d * 1.5 / self.vp.zoom, f"Wall {n + 1}: {w.material}, {loss:g} dB")
                     )
-            walk = self.plan.walk
-            if walk is not None:
-                for n in sorted({e.point for e in walk.entries}):
-                    pt = self.survey.points[n]
-                    found.append(
-                        (math.hypot(pt.x - x, pt.y - y) * 1.5, _spv().error_detail(walk, n))
-                    )  # an AP marker wins where it sits on a ring
+            for ring in _spv().error_rings(self.survey, self.plan.walk):
+                found.append(
+                    (math.hypot(ring.x - x, ring.y - y) * 1.5, _spv().ring_detail(ring))
+                )  # an AP marker wins where it sits on a ring
         else:
             found = [(math.hypot(m.x - x, m.y - y), _scv().mark_label(m)) for m in self._marks()]
         found = [f for f in found if f[0] <= reach]
@@ -1016,13 +1013,10 @@ class SurveyView(QWidget):
         assert self._diff_cache is not None
         return self._diff_cache
 
-    def overlays(
-        self, dark: bool, keep_all: bool = False
-    ) -> tuple[Overlay | None, Overlay | None, bool]:
-        """(under, over, rings): what is painted for the layer on show besides the plan.
-        `keep_all` is for a picture to export: no label may be left off for want of room."""
+    def overlays(self, dark: bool) -> tuple[Overlay | None, Overlay | None, bool]:
+        """(under, over, rings): what is painted for the layer on show besides the plan."""
         if self.plan is not None:
-            return _spv().plan_overlays(self.plan, self.survey, dark, keep_all)
+            return _spv().plan_overlays(self.plan, self.survey, dark)
         marks = self._marks()
         if self.diff_kind is None:
             return None, (_scv().ap_over(marks) if marks else None), True
@@ -1050,7 +1044,7 @@ class SurveyView(QWidget):
             _spv().paint_prediction_legend(
                 p, rect, self.plan.layer, s, style, self.plan.prediction, len(s.walls),
                 len(s.virtual_aps),
-                bool(self.plan.walk is not None and self.plan.walk.entries),
+                bool(_spv().error_rings(s, self.plan.walk)),
             )  # fmt: skip
         elif self.diff_kind is not None and self.comparison is not None:
             _scv().paint_diff_legend(p, rect, self.comparison, self.diff_kind, style)
@@ -1258,7 +1252,7 @@ class SurveyView(QWidget):
             heat = heat_images(grid, self.spec, False) if grid is not None else None
         vp = Viewport()
         vp.zoom, vp.ox, vp.oy = f, 0.0, float(strip)
-        under, over, rings = self.overlays(False, True)
+        under, over, rings = self.overlays(False)
         p = QPainter(img)
         paint_scene(
             p, vp, s, self.plan_image, heat, grid, self.spec, self.values, style,

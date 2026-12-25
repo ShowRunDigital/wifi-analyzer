@@ -9,21 +9,25 @@ same hatch for the bands below it; it is drawn cell by cell without smoothing.
 Walls are lines whose style depends on the material and whose loss is written beside them (the
 loss is never left to colour). A virtual AP is a square with its number, name, band and EIRP
 beside it (the diamonds of the measured AP estimates are not shown in this mode). Measured
-points appear only when a virtual AP is matched to a measured radio, as small rings carrying
-the signed error: predicted minus measured.
+points appear only when a virtual AP is matched to a measured radio, as marks whose colour and
+shape give the size and sign of the error (predicted minus measured; the largest one where
+several virtual APs meet at a point). The number is printed only where it plainly belongs to
+its mark (labels.owns); every value is in the hover readout and the report.
 """
 
 from __future__ import annotations
 
+import dataclasses
+import math
 from dataclasses import dataclass, field
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt
-from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QImage, QPainter, QPen
+from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QImage, QPainter, QPen, QPolygonF
 
 from . import heatmap as hm
 from . import predict as pr
 from . import survey_model as sm
-from .labels import Box, Item, place
+from .labels import OWN_MARGIN, Box, CentreIndex, Item, Placer, candidates, place
 from .survey_compare_view import _patterned
 from .survey_view import (
     HALO,
@@ -39,7 +43,9 @@ from .viewport import Viewport
 TOOL_WALL, TOOL_SELECT, TOOL_AP = "wall", "select", "ap"
 HIT_WALL_PX = 7.0
 HIT_AP_PX = 12.0
-RING_OUTER = 4.75  # px (times mark scale): an error ring's radius and half its pen
+MARK_R = 5.5  # px (times mark scale): the half size of an error mark
+MARK_OUTER = 7.0  # px: half the square an error mark and its halo take (kept clear)
+NUMBER_GAP = 2.0  # px: from that square to the number beside it
 MAX_WALL_LABELS = 40  # more walls than this are labelled only when selected
 
 _DASHES: dict[str, tuple[Qt.PenStyle, float]] = {
@@ -188,20 +194,22 @@ class PlanLabels:
     """Where each label of the planning map goes, in screen pixels. A label is its text and
     the box it takes (halo included)."""
 
-    aps: list[tuple[str, Box]] = field(default_factory=list)
-    errors: list[tuple[str, Box | None]] = field(default_factory=list)  # None: no room
+    aps: list[tuple[str, Box | None]] = field(default_factory=list)
+    # per error mark, in point order; None: not printed
+    errors: list[tuple[str, Box | None]] = field(default_factory=list)
     walls: dict[int, tuple[str, Box | None]] = field(default_factory=dict)  # None: no room
 
     def all_boxes(self) -> list[Box]:
         return (
-            [b for _t, b in self.aps]
+            [b for _t, b in self.aps if b is not None]
             + [b for _t, b in self.errors if b is not None]
             + [b for _t, b in self.walls.values() if b is not None]
         )
 
     @property
     def hidden_errors(self) -> int:
-        return sum(1 for _t, b in self.errors if b is None)
+        """Numbers not printed (a mark with no value has no number to print)."""
+        return sum(1 for t, b in self.errors if b is None and t)
 
     @property
     def hidden_walls(self) -> int:
@@ -213,12 +221,14 @@ class PlanLabels:
 
 
 def hidden_text(errors: int, walls: int) -> str:
+    """The note for numbers not printed: how many, and that the marks still show them all."""
+    still = "ring colour and shape still show every error"
     if errors and walls:
-        return f"{errors} error numbers, {walls} wall losses hidden; hover or zoom in"
+        return f"{errors} error numbers and {walls} wall losses not printed; {still}"
     if errors:
-        return f"{errors} error numbers hidden; hover a ring or zoom in"
+        return f"{errors} error numbers not printed; {still}"
     if walls:
-        return f"{walls} wall losses hidden; hover a wall or zoom in"
+        return f"{walls} wall losses not printed; hover a wall"
     return ""
 
 
@@ -258,15 +268,217 @@ def paint_hidden_note(
     p.restore()
 
 
-def error_detail(walk: pr.WalkError, index: int) -> str:
-    """The errors at one measured point in words, for the readout (the map may have no room
-    for its number)."""
-    parts = [
-        f"{e.error_db:+.0f} dB against virtual AP {e.ap + 1}"
-        for e in sorted(walk.entries, key=lambda e: e.ap)
-        if e.point == index
+# ------------------------------------------------------------------ the error marks
+ERR_CLOSE_DB = 2  # whole dB: an error this small or smaller is "close" (project choice)
+ERR_LARGE_DB = 6  # whole dB: this large or larger is "large"; in between is "moderate"
+E_NONE, E_CLOSE = "none", "close"
+E_OVER, E_OVER_LARGE = "over-moderate", "over-large"
+E_UNDER, E_UNDER_LARGE = "under-moderate", "under-large"
+# the key, in the order of the legend: text that says the thresholds and what the sign means
+ERROR_KEY: list[tuple[str, str]] = [
+    (E_OVER_LARGE, f"+{ERR_LARGE_DB} or more, too high"),
+    (E_OVER, f"+{ERR_CLOSE_DB + 1} to +{ERR_LARGE_DB - 1}"),
+    (E_CLOSE, f"within \u00b1{ERR_CLOSE_DB}"),
+    (E_UNDER, f"-{ERR_CLOSE_DB + 1} to -{ERR_LARGE_DB - 1}"),
+    (E_UNDER_LARGE, f"-{ERR_LARGE_DB} or less, too low"),
+    (E_NONE, "no value"),
+]
+# Diverging: warm for a prediction too high (it promises coverage the walk did not find),
+# purple for too low (blue is the heat map's), neutral grey between. Checked with the dataviz
+# palette validator on white, on the lightest heat band and on the dark paper; the shape (up,
+# down, circle, filled for large) tells the classes apart without colour.
+_ERR_HEX_LIGHT = {"over": "#c2410c", "under": "#7e3fa6", "close": "#6b6b6b"}
+_ERR_HEX_DARK = {"over": "#e8763a", "under": "#b085d6", "close": "#a0a0a0"}
+
+
+def rounded_db(e: float) -> int:
+    """An error in whole dB, half away from zero (what is printed and what is classed)."""
+    return int(math.floor(abs(e) + 0.5)) * (1 if e > 0 else -1)
+
+
+def error_text(e: float) -> str:
+    db = rounded_db(e)
+    return f"{db:+d}" if db else "0"
+
+
+def error_class(e: float | None) -> str:
+    """The class of a mark: by the error's size in whole dB and its sign."""
+    if e is None or not math.isfinite(e):
+        return E_NONE
+    db = rounded_db(e)
+    if abs(db) <= ERR_CLOSE_DB:
+        return E_CLOSE
+    if db > 0:
+        return E_OVER_LARGE if db >= ERR_LARGE_DB else E_OVER
+    return E_UNDER_LARGE if -db >= ERR_LARGE_DB else E_UNDER
+
+
+@dataclass(frozen=True)
+class ErrorRing:
+    """One measured point on the planning map and its errors, one per matched virtual AP
+    that was heard there (none: no value)."""
+
+    point: int
+    x: float
+    y: float
+    errors: tuple[pr.PointError, ...]
+
+    @property
+    def worst(self) -> pr.PointError | None:
+        usable = [e for e in self.errors if math.isfinite(e.error_db)]
+        return max(usable, key=lambda e: (abs(e.error_db), -e.ap)) if usable else None
+
+    @property
+    def size(self) -> float:
+        """The largest absolute error, for the order numbers are placed in (-1: no value)."""
+        w = self.worst
+        return -1.0 if w is None else abs(w.error_db)
+
+    @property
+    def cls(self) -> str:
+        w = self.worst
+        return error_class(None if w is None else w.error_db)
+
+    @property
+    def text(self) -> str:
+        w = self.worst
+        return "" if w is None else error_text(w.error_db)
+
+
+def error_rings(survey: sm.Survey, walk: pr.WalkError | None) -> list[ErrorRing]:
+    """One mark per measured point of a walk with a matched radio, in point order: the points
+    where no matched radio was heard too (no value, never shown as a zero error)."""
+    if walk is None or (not walk.entries and not walk.matched_aps):
+        return []
+    by_point: dict[int, list[pr.PointError]] = {}
+    for e in walk.entries:
+        by_point.setdefault(e.point, []).append(e)
+    return [
+        ErrorRing(n, p.x, p.y, tuple(sorted(by_point.get(n, ()), key=lambda e: e.ap)))
+        for n, p in enumerate(survey.points)
     ]
-    return f"Point {index + 1}: predicted minus measured, " + ", ".join(parts)
+
+
+def ring_detail(ring: ErrorRing) -> str:
+    """Every error at one measured point in words, for the readout (the map may print none,
+    and prints only the largest)."""
+    if ring.worst is None:
+        return f"Point {ring.point + 1}: no error (no matched radio was heard here)"
+    parts = [f"{error_text(e.error_db)} dB against virtual AP {e.ap + 1}" for e in ring.errors]
+    label = dict(ERROR_KEY)[ring.cls]
+    return f"Point {ring.point + 1}: predicted minus measured, {', '.join(parts)} ({label})"
+
+
+def _mark_colour(cls: str, style: SceneStyle) -> QColor:
+    table = _ERR_HEX_DARK if style.dark_paper else _ERR_HEX_LIGHT
+    return QColor(table["over" if cls.startswith("over") else "under" if cls.startswith("under")
+                        else "close"])  # fmt: skip
+
+
+def _triangle(c: QPointF, r: float, up: bool) -> QPolygonF:
+    k = -1.0 if up else 1.0  # the tip above the centre for a prediction too high
+    return QPolygonF(
+        [
+            QPointF(c.x(), c.y() + k * r),
+            QPointF(c.x() + 0.95 * r, c.y() - k * 0.65 * r),
+            QPointF(c.x() - 0.95 * r, c.y() - k * 0.65 * r),
+        ]
+    )
+
+
+def paint_error_mark(p: QPainter, c: QPointF, cls: str, style: SceneStyle, ms: float) -> None:
+    """One error mark: a grey circle when close, a triangle pointing up (too high) or down (too
+    low), hollow when moderate and filled when large; no value is a dotted circle with a cross.
+    Each sits on a paper halo so it reads on any band of the heat map; its lines are the ink
+    of that paper (a legend's text ink may differ)."""
+    r = MARK_R * ms
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    colour = _mark_colour(cls, style)
+    if cls in (E_CLOSE, E_NONE):
+        rr = 0.8 * r
+        p.setPen(QPen(style.paper, 4.5 * ms))
+        p.setBrush(style.paper)
+        p.drawEllipse(c, rr, rr)
+        if cls == E_CLOSE:
+            p.setPen(QPen(colour, 2.0 * ms))
+            p.drawEllipse(c, rr, rr)
+        else:
+            p.setPen(QPen(style.paper_ink, 1.3 * ms, Qt.PenStyle.DotLine))
+            p.drawEllipse(c, rr, rr)
+            q = 0.4 * rr
+            p.setPen(QPen(style.paper_ink, 1.2 * ms))
+            p.drawLine(QPointF(c.x() - q, c.y() - q), QPointF(c.x() + q, c.y() + q))
+            p.drawLine(QPointF(c.x() - q, c.y() + q), QPointF(c.x() + q, c.y() - q))
+    else:
+        tri = _triangle(c, r, cls.startswith("over"))
+        join = Qt.PenJoinStyle.RoundJoin
+        p.setPen(QPen(style.paper, 4.0 * ms, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, join))
+        p.setBrush(style.paper)
+        p.drawPolygon(tri)
+        if cls in (E_OVER_LARGE, E_UNDER_LARGE):
+            p.setPen(QPen(style.paper_ink, 1.2 * ms, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                          join))  # fmt: skip
+            p.setBrush(colour)
+        else:
+            p.setPen(QPen(colour, 2.0 * ms, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                          join))  # fmt: skip
+            p.setBrush(style.paper)
+        p.drawPolygon(tri)
+    p.restore()
+
+
+def _key_font(font: QFont, ms: float) -> QFont:
+    f = QFont(font)
+    f.setPixelSize(max(round(11 * ms), 6))
+    return f
+
+
+KEY_TITLE = "Error, predicted - measured (dB):"
+
+
+def _key_layout(
+    font: QFont, x: float, y: float, width: float, ms: float, title: bool = True
+) -> list[tuple]:
+    """Where the key's title and entries go: ('title'|cls, text, x, y), wrapped to `width`.
+    Without the title (a narrow legend) the entries' own words still say what they mean."""
+    fm = QFontMetrics(_key_font(font, ms))
+    row = fm.height() + 4 * ms
+    out: list[tuple] = [("title", KEY_TITLE, x, y)] if title else []
+    cx = x + fm.horizontalAdvance(KEY_TITLE) + 10 * ms if title else x
+    cy = y
+    for cls, label in ERROR_KEY:
+        w = 2 * MARK_OUTER * ms + 3 * ms + fm.horizontalAdvance(label) + 10 * ms
+        if cx + w > x + width and cx > x:
+            cx, cy = x, cy + row
+        out.append((cls, label, cx, cy))
+        cx += w
+    return out
+
+
+def error_key_height(font: QFont, width: float, ms: float, title: bool = True) -> float:
+    fm = QFontMetrics(_key_font(font, ms))
+    last = _key_layout(font, 0.0, 0.0, width, ms, title)[-1]
+    return last[3] + fm.height()
+
+
+def paint_error_key(p: QPainter, x: float, y: float, width: float, style: SceneStyle,
+                    ms: float, title: bool = True) -> float:  # fmt: skip
+    """The key to the error marks from (x, y), wrapped to `width`; returns its height."""
+    p.save()
+    font = _key_font(p.font(), ms)
+    p.setFont(font)
+    fm = QFontMetrics(font)
+    for cls, text, tx, ty in _key_layout(p.font(), x, y, width, ms, title):
+        p.setPen(style.ink)
+        if cls == "title":
+            p.drawText(QPointF(tx, ty + fm.ascent()), text)
+            continue
+        paint_error_mark(p, QPointF(tx + MARK_OUTER * ms, ty + fm.height() / 2), cls, style, ms)
+        p.setPen(style.ink)
+        p.drawText(QPointF(tx + 2 * MARK_OUTER * ms + 3 * ms, ty + fm.ascent()), text)
+    p.restore()
+    return error_key_height(p.font(), width, ms, title)
 
 
 def _text_item(
@@ -277,30 +489,26 @@ def _text_item(
     r: float,
     ms: float,
     also: tuple = (),
-    tight: bool = False,
 ) -> Item:
     fm = QFontMetrics(font)
     halo = HALO * ms
-    # digits, signs and a slash do not reach the descender, so the box is one ascent tall
-    # (and drawn from its top by the ascent): two rows of numbers fit between rings
-    h = fm.ascent() + 1 if tight else fm.height()
-    return Item(cx, cy, r, fm.horizontalAdvance(text) + 2 * halo, h, also)
+    return Item(cx, cy, r, fm.horizontalAdvance(text) + 2 * halo, fm.height(), also)
 
 
-def error_groups(walk: pr.WalkError) -> list[tuple[int, str, float]]:
-    """One (point index, text, largest absolute error) per ring: a point heard against two
-    matched virtual APs has one ring and one label with an error per AP, in AP order
-    ('+2/-4')."""
-    by_point: dict[int, list[pr.PointError]] = {}
-    for e in walk.entries:
-        by_point.setdefault(e.point, []).append(e)
+def number_places(cx: float, cy: float, w: float, h: float, ms: float) -> list[Box]:
+    """The eight places a number may take beside its mark, nearest first: right, left, above,
+    below (NUMBER_GAP off the square the mark keeps clear), then the four corners. Nothing is
+    slid sideways, so a number never drifts towards a neighbour."""
+    d = (MARK_OUTER + NUMBER_GAP) * ms
     return [
-        (
-            n,
-            "/".join(f"{e.error_db:+.0f}" for e in sorted(es, key=lambda e: e.ap)),
-            max(abs(e.error_db) for e in es),
-        )
-        for n, es in by_point.items()
+        Box(cx + d, cy - h / 2, w, h),
+        Box(cx - d - w, cy - h / 2, w, h),
+        Box(cx - w / 2, cy - d - h, w, h),
+        Box(cx - w / 2, cy + d, w, h),
+        Box(cx + d, cy - d - h, w, h),
+        Box(cx + d, cy + d, w, h),
+        Box(cx - d - w, cy - d - h, w, h),
+        Box(cx - d - w, cy + d, w, h),
     ]
 
 
@@ -320,20 +528,19 @@ def plan_labels(
     font: QFont,
     avoid: list[QRectF] | None = None,
     numbers_only: bool = False,
-    keep_all: bool = False,
 ) -> PlanLabels:
-    """Place every label of the planning map so that none covers another label, a virtual AP,
-    an error ring, the banner or anything in `avoid` (the scale bar, measured points). Virtual
-    AP labels choose first, then the error numbers, then the wall losses. An error number
-    with no free place is left off the map (its box is None) and is in the readout instead,
-    unless `keep_all` (a picture to export, which has no readout)."""
+    """Place the labels of the planning map so that none covers another label, a virtual AP,
+    an error mark, the banner or anything in `avoid` (the scale bar, measured points). Virtual
+    AP labels choose first, then the wall losses, then the error numbers, largest error first.
+    A number is printed only at one of its own places (number_places) where it plainly belongs
+    to its mark (labels.owns); otherwise it is not printed (None) and the note counts it. The
+    same holds for a picture to export: its marks still show every error by colour and shape,
+    and the report lists every value."""
     bounds = Box(0, 0, size.width(), size.height())
     fixed = [Box(r.x(), r.y(), r.width(), r.height()) for r in (avoid or [])]
     b = banner_box(font, ms)
     fixed.append(Box(b.x(), b.y(), b.width(), b.height()).inflated(2 * ms))
-    n = hidden_note_box(
-        font, ms, HIDDEN_WORST, size.width()
-    )  # kept free in case labels end up hidden
+    n = hidden_note_box(font, ms, HIDDEN_WORST, size.width())  # kept free for the note
     fixed.append(Box(n.x(), n.y(), n.width(), n.height()).inflated(2 * ms))
     ap_font, err_font = _bold(font, 11, ms), _bold(font, 10, ms)
     # markers of the virtual APs (and the ring that shows one is selected)
@@ -347,48 +554,59 @@ def plan_labels(
         c = QPointF(*vp.to_screen(x, y))
         centres.append(c)
         fixed.append(_box(c, 7 * ms + (6 * ms if i == state.sel_ap else 1.5 * ms)))
-    # error rings and where their numbers go unless something else is in the way
-    walk = state.walk
-    rings: list[tuple[str, QPointF]] = []
-    worsts: list[float] = []
-    if walk is not None:
-        for n, text, worst in error_groups(walk):
-            pt = survey.points[n]
-            rings.append((text, QPointF(*vp.to_screen(pt.x, pt.y))))
-            worsts.append(worst)
-    err_items = [
-        _text_item(err_font, t, c.x(), c.y(), RING_OUTER * ms, ms, tight=True) for t, c in rings
-    ]
-    for _t, c in rings:
-        fixed.append(_box(c, RING_OUTER * ms))
+    rings = error_rings(survey, state.walk)
+    spots = [vp.to_screen(r.x, r.y) for r in rings]
+    fixed += [_box(QPointF(*c), MARK_OUTER * ms) for c in spots]
     out = PlanLabels()
     ap_texts = [str(i + 1) if numbers_only else ap_label(i, ap) for i, ap in enumerate(aps)]
-    ap_items = [
-        _text_item(ap_font, t, c.x(), c.y(), 7 * ms + 1.5 * ms, ms)
-        for t, c in zip(ap_texts, centres, strict=True)
-    ]
-    # the largest errors choose first, so a big one is never hidden while a small one is shown
-    order = sorted(range(len(err_items)), key=lambda k: (-worsts[k], k))
-
-    def place_errors(blockers: list[Box], drop: bool) -> list[Box | None]:
-        got = place([err_items[k] for k in order], bounds, blockers, gap=0.5 * ms, drop=drop)
-        placed: list[Box | None] = [None] * len(err_items)
-        for k, bx in zip(order, got, strict=True):
-            placed[k] = bx
-        return placed
-
-    # First a trial of the error numbers with only the markers in the way: where they would go
-    # tells the AP and wall labels what they may cover if they must (the smallest errors),
-    # which is better than a label taking a big error's place just because it chose first.
-    trial = place_errors(list(fixed), drop=True)
-    soft = [(bx, 1.0 + worsts[k]) for k, bx in enumerate(trial) if bx is not None]
-    placed = place(ap_items, bounds, fixed, gap=3 * ms, soft=soft)
-    out.aps = list(zip(ap_texts, placed, strict=True))
-    fixed += [bx for bx in placed if bx is not None]
+    out.aps = _place_aps(ap_texts, centres, bounds, fixed, ap_font, ms)
+    fixed += [bx for _t, bx in out.aps if bx is not None]
     if len(walls) <= MAX_WALL_LABELS or state.sel_wall is not None:
-        _place_walls(out, survey, state, walls, table, vp, font, ms, fixed, soft, keep_all)
-    placed = place_errors(fixed, drop=not keep_all)
-    out.errors = [(t, bx) for (t, _c), bx in zip(rings, placed, strict=True)]
+        _place_walls(out, survey, state, walls, table, vp, font, ms, fixed)
+    # the error numbers: only where each plainly belongs to its own mark
+    owner = CentreIndex(spots)
+    fm = QFontMetrics(err_font)
+    items: list[Item] = []
+    for k, ((cx, cy), ring) in enumerate(zip(spots, rings, strict=True)):
+        w, h = fm.horizontalAdvance(ring.text) + 2 * HALO * ms, fm.height()
+        ok = ()
+        if ring.text:
+            ok = tuple(
+                bx for bx in number_places(cx, cy, w, h, ms) if owner.owns(bx, k, OWN_MARGIN * ms)
+            )
+        items.append(Item(cx, cy, MARK_OUTER * ms, w, h, places=ok))
+    order = sorted(range(len(rings)), key=lambda k: (-rings[k].size, k))
+    got = place([items[k] for k in order], bounds, fixed, drop=True)
+    boxes: list[Box | None] = [None] * len(rings)
+    for k, bx in zip(order, got, strict=True):
+        boxes[k] = bx
+    out.errors = [(r.text, bx) for r, bx in zip(rings, boxes, strict=True)]
+    return out
+
+
+def _place_aps(
+    texts: list[str], centres: list[QPointF], bounds: Box, fixed: list[Box], font: QFont,
+    ms: float,
+) -> list[tuple[str, Box | None]]:  # fmt: skip
+    """The virtual AP labels, in AP order. A label goes where it plainly belongs to its own
+    marker rather than another AP's (labels.owns); failing that its number alone does (the
+    name is in the readout); failing both, the full label goes where it hides least."""
+    owner = CentreIndex([(c.x(), c.y()) for c in centres])
+    placer = Placer(bounds, fixed)
+    r, gap = 7 * ms + 1.5 * ms, 3 * ms
+    out: list[tuple[str, Box | None]] = []
+    for i, (text, c) in enumerate(zip(texts, centres, strict=True)):
+        got: tuple[str, Box | None] | None = None
+        for t in dict.fromkeys((text, str(i + 1))):  # the label, then its number alone
+            item = _text_item(font, t, c.x(), c.y(), r, ms)
+            mine = tuple(bx for bx in candidates(item, gap) if owner.owns(bx, i, OWN_MARGIN * ms))
+            bx = placer.put(dataclasses.replace(item, places=mine), gap, drop=True)
+            if bx is not None:
+                got = (t, bx)
+                break
+        if got is None:
+            got = (text, placer.put(_text_item(font, text, c.x(), c.y(), r, ms), gap))
+        out.append(got)
     return out
 
 
@@ -402,8 +620,6 @@ def _place_walls(
     font: QFont,
     ms: float,
     fixed: list[Box],
-    soft: list[tuple[Box, float]],
-    keep_all: bool,
 ) -> None:
     """The wall losses: each inside the plan beside its wall, or left off (and counted)."""
     wall_font = _bold(font, 11, ms)
@@ -422,9 +638,8 @@ def _place_walls(
         )
         idx.append((i, text))
         items.append(_text_item(wall_font, text, mid[0], mid[1], 3 * ms, ms, along))
-    # a wall's loss stays inside the plan beside its wall, or is left off (and said so)
     plan = Box(vp.ox, vp.oy, survey.plan.width * vp.zoom, survey.plan.height * vp.zoom)
-    placed = place(items, plan, fixed, gap=2 * ms, drop=not keep_all, soft=soft)
+    placed = place(items, plan, fixed, gap=2 * ms, drop=True)
     out.walls = {i: (t, bx) for (i, t), bx in zip(idx, placed, strict=True)}
     fixed += [bx for bx in placed if bx is not None]  # the error numbers keep clear of them
 
@@ -442,15 +657,15 @@ def paint_walls(
     table: dict[str, float],
     selected: int | None,
     ms: float,
-    labels: PlanLabels | None = None,
+    labels: PlanLabels,
 ) -> None:
+    """Walls as lines styled by material, with the losses `labels` found room for."""
     p.save()
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     font = p.font()
     font.setPixelSize(max(round(11 * ms), 6))
     font.setBold(True)
     p.setFont(font)
-    label_all = len(walls) <= MAX_WALL_LABELS
     for i, w in enumerate(walls):
         a, b = vp.to_screen(w.x1, w.y1), vp.to_screen(w.x2, w.y2)
         dash, width = _DASHES[w.material]
@@ -461,14 +676,9 @@ def paint_walls(
         pen.setCapStyle(Qt.PenCapStyle.FlatCap)
         p.setPen(pen)
         p.drawLine(QPointF(*a), QPointF(*b))
-        if labels is not None:
-            if i in labels.walls and labels.walls[i][1] is not None:
-                text, box = labels.walls[i]
-                _draw_label(p, text, box, style, ms)
-        elif label_all or i == selected:
-            mid = QPointF((a[0] + b[0]) / 2 + 4 * ms, (a[1] + b[1]) / 2 - 4 * ms)
-            text = wall_label(w, table)
-            _halo_text(p, mid, f"{w.material} {text}" if i == selected else text, style, ms)
+        text, box = labels.walls.get(i, ("", None))
+        if box is not None:
+            _draw_label(p, text, box, style, ms)
     p.restore()
 
 
@@ -484,19 +694,16 @@ def paint_virtual_aps(
     selected: int | None,
     drag: tuple[int, float, float] | None,
     ms: float,
-    size: QSize | None = None,
-    numbers_only: bool = False,
-    labels: PlanLabels | None = None,
+    labels: PlanLabels,
 ) -> None:
-    """Virtual APs: a square with a cross (unlike the measured AP diamonds), then its label.
-    `numbers_only` labels only the number (a report that masks names)."""
+    """Virtual APs: a square with a cross (unlike the measured AP diamonds), then the label
+    `labels` placed for it."""
     p.save()
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     font = p.font()
     font.setPixelSize(max(round(11 * ms), 6))
     font.setBold(True)
     p.setFont(font)
-    fm = QFontMetrics(font)
     for i, ap in enumerate(aps):
         x, y = (drag[1], drag[2]) if drag is not None and drag[0] == i else (ap.x, ap.y)
         sx, sy = vp.to_screen(x, y)
@@ -511,17 +718,9 @@ def paint_virtual_aps(
         p.setPen(QPen(style.paper, 1.5 * ms))
         p.drawLine(QPointF(sx - 0.55 * r, sy), QPointF(sx + 0.55 * r, sy))
         p.drawLine(QPointF(sx, sy - 0.55 * r), QPointF(sx, sy + 0.55 * r))
-        if labels is not None:
-            text, box = labels.aps[i]
+        text, box = labels.aps[i]
+        if box is not None:
             _draw_label(p, text, box, style, ms)
-            continue
-        text = str(i + 1) if numbers_only else ap_label(i, ap)
-        at = QPointF(sx + r + 4 * ms, sy + 4 * ms)
-        if size is not None:
-            width = fm.horizontalAdvance(text)
-            if at.x() + width > size.width():
-                at = QPointF(sx - r - 4 * ms - width, at.y())
-        _halo_text(p, at, text, style, ms)
     p.restore()
 
 
@@ -532,28 +731,23 @@ def paint_errors(
     survey: sm.Survey,
     walk: pr.WalkError,
     ms: float,
-    labels: PlanLabels | None = None,
+    labels: PlanLabels,
 ) -> None:
-    """The measured points of a matched radio as small rings with the signed error beside them
-    (predicted minus measured). No measured value is painted as a heat colour."""
+    """The measured points of a matched radio as error marks (the class of the largest error
+    there), each with its number where `labels` found it a place of its own. No measured
+    value is painted as a heat colour."""
     p.save()
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     font = p.font()
     font.setPixelSize(max(round(10 * ms), 6))
     font.setBold(True)
     p.setFont(font)
-    for n, (index, text, _worst) in enumerate(error_groups(walk)):
-        pt = survey.points[index]
-        sx, sy = vp.to_screen(pt.x, pt.y)
-        p.setPen(QPen(style.ink, 1.5 * ms))
-        p.setBrush(style.paper)
-        p.drawEllipse(QPointF(sx, sy), 4 * ms, 4 * ms)
-        if labels is not None:
+    for n, ring in enumerate(error_rings(survey, walk)):
+        paint_error_mark(p, QPointF(*vp.to_screen(ring.x, ring.y)), ring.cls, style, ms)
+        if n < len(labels.errors):
             text, box = labels.errors[n]
             if box is not None:
                 _draw_label(p, text, box, style, ms)
-        else:
-            _halo_text(p, QPointF(sx + 6 * ms, sy - 5 * ms), text, style, ms)
     p.restore()
 
 
@@ -584,10 +778,9 @@ def scene_over(
     table: dict[str, float],
     note: str = "",
     numbers_only: bool = False,
-    keep_all: bool = False,
 ) -> Overlay:
-    """The `over` hook of paint_scene for planning: walls, virtual APs, errors, the banner,
-    and a note when the screen had no room for every number."""
+    """The `over` hook of paint_scene for planning: walls, virtual APs, error marks, the
+    banner, and a note saying how many numbers were not printed."""
     walk = state.walk
 
     def paint(p: QPainter, vp: Viewport, style: SceneStyle, size: QSize, ms: float) -> None:
@@ -603,16 +796,13 @@ def scene_over(
             p.font(),
             style.avoid,
             numbers_only,
-            keep_all,
         )
         paint_walls(p, vp, style, walls, table, state.sel_wall, ms, labels)
-        if walk is not None and walk.entries:
+        if walk is not None:
             paint_errors(p, vp, style, survey, walk, ms, labels)
         if state.wall_start is not None:
             paint_wall_in_progress(p, vp, style, state.wall_start, state.hover)
-        paint_virtual_aps(
-            p, vp, style, aps, state.sel_ap, state.drag, ms, size, numbers_only, labels
-        )
+        paint_virtual_aps(p, vp, style, aps, state.sel_ap, state.drag, ms, labels)
         paint_banner(p, style, ms)
         if labels.note():
             paint_hidden_note(p, style, labels.note(), ms, size.width())
@@ -620,6 +810,22 @@ def scene_over(
             paint_note(p, style, note, ms)
 
     return paint
+
+
+def _lines(fm: QFontMetrics, text: str, width: float, most: int) -> list[str]:
+    """`text` wrapped at spaces to `width`, at most `most` lines; a cut last line ends in an
+    ellipsis (the whole text is in the side panel and the exported legend)."""
+    out: list[str] = []
+    words = text.split()
+    while words and len(out) < most:
+        line = words.pop(0)
+        while words and fm.horizontalAdvance(line + " " + words[0]) <= width:
+            line += " " + words.pop(0)
+        out.append(line)
+    if words and out:
+        rest = out[-1] + " " + " ".join(words)
+        out[-1] = fm.elidedText(rest, Qt.TextElideMode.ElideRight, int(width))
+    return out
 
 
 def paint_prediction_legend(
@@ -667,10 +873,15 @@ def paint_prediction_legend(
         f"ITU-R P.1238 (secondary source), N = {survey.exponent_n:g}. "
         f"{n_walls} walls (losses are planning estimates), {n_aps} virtual APs{cell}."
     )
-    if with_errors:
-        text += " Rings: error in dB, predicted - measured."
-    box = QRectF(kx, top - 2, max(rect.right() - kx - 8, 60.0), rect.bottom() - top)
-    p.drawText(box, int(Qt.TextFlag.TextWordWrap), text)
+    width = max(rect.right() - kx - 8, 60.0)
+    mtop = top - 2
+    if with_errors:  # the key to the error marks first (it is what the marks mean), then the
+        # model in the lines left (the side panel has it in full)
+        title = error_key_height(p.font(), width, 1.0) <= rect.bottom() - mtop - fm.height()
+        mtop += paint_error_key(p, kx, mtop, width, style, 1.0, title) + 3
+    most = max(int((rect.bottom() - 2 - mtop) // fm.height()), 0)
+    for i, line in enumerate(_lines(fm, text, width, most)):
+        p.drawText(QPointF(kx, mtop + i * fm.height() + fm.ascent()), line)
     y = top + sw_h + 4 + fm.height() + 6
     p.drawText(
         QPointF(x0, y + fm.ascent()),
@@ -688,12 +899,16 @@ def render_prediction_image(
     numbers_only: bool = False,
 ) -> QImage:
     """One predicted layer on white paper, `width_px` wide, for exports and reports. The
-    banner is part of the picture, so it cannot be cut off from it."""
+    banner is part of the picture, so it cannot be cut off from it, and so is the key to the
+    error marks (in a strip under the plan) when there are any."""
     f = width_px / survey.plan.width
     ms = max(1.0, width_px / 700)
     w, h = max(width_px, 1), max(round(survey.plan.height * f), 1)
     strip = round(banner_strip(QFont(), ms))
-    img = QImage(w, h + strip, QImage.Format.Format_RGB32)
+    key_h = 0
+    if error_rings(survey, walk):
+        key_h = round(error_key_height(QFont(), w - 16 * ms, ms) + 12 * ms)
+    img = QImage(w, h + strip + key_h, QImage.Format.Format_RGB32)
     style = SceneStyle(False, QColor("#ffffff"), QColor("#666666"), QColor("#0f6cbd"))
     img.fill(style.paper)
     vp = Viewport()
@@ -704,7 +919,7 @@ def render_prediction_image(
     state = PlanState(layer=kind, prediction=pred, walk=walk)
     over = scene_over(
         survey, state, list(survey.walls), list(survey.virtual_aps), dict(survey.wall_losses),
-        numbers_only=numbers_only, keep_all=True,
+        numbers_only=numbers_only,
     )  # fmt: skip
     p = QPainter(img)
     paint_scene(
@@ -712,12 +927,14 @@ def render_prediction_image(
         QSize(w, h + strip), mark_scale=ms, scale_bar=False, under=under, over=over,
         rings=False,
     )  # fmt: skip
+    if key_h:
+        paint_error_key(p, 8 * ms, h + strip + 6 * ms, w - 16 * ms, style, ms)
     p.end()
     return img
 
 
 def plan_overlays(
-    state: PlanState, survey: sm.Survey, dark: bool, keep_all: bool = False
+    state: PlanState, survey: sm.Survey, dark: bool
 ) -> tuple[Overlay | None, Overlay | None, bool]:
     """(under, over, rings) of the map in planning mode. The predicted image is cached on the
     state until the prediction, layer, paper or pass level change."""
@@ -739,7 +956,6 @@ def plan_overlays(
         list(survey.virtual_aps),
         dict(survey.wall_losses),
         "" if pred is not None else state.note,
-        keep_all=keep_all,
     )
     return under, over, False
 

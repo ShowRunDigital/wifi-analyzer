@@ -7,7 +7,7 @@ import dataclasses
 import unittest
 from unittest import mock
 
-from PySide6.QtCore import QRectF, QSize
+from PySide6.QtCore import QPointF, QRectF, QSize
 from PySide6.QtGui import QColor, QFont, QImage, QPainter
 
 from qt_env import ensure_app, wait_prediction
@@ -78,16 +78,63 @@ class PlacementTests(unittest.TestCase):
         self.assertIsNotNone(got)
         self.assertEqual(lb.overlapping_pairs([got, *blockers]), [])
 
-    def test_among_free_places_the_one_covering_the_least_is_taken(self):
-        bounds = lb.Box(0, 0, 200, 12)
-        item = lb.Item(100, 6, 5, 30, 12)
-        first = lb.place([item], bounds, [])[0]
-        self.assertGreaterEqual(first.x, 100)  # nothing in the way: the right side, as always
-        soft = [(lb.Box(100, 0, 100, 12), 10.0), (lb.Box(0, 0, 100, 12), 1.0)]
-        got = lb.place([item], bounds, [], soft=soft)[0]
-        self.assertLess(got.right, 100)  # the left covers the cheaper thing
-        hard = lb.place([item], bounds, [lb.Box(0, 0, 100, 12)], soft=soft)[0]
-        self.assertGreaterEqual(hard.x, 100)  # a hard blocker still wins over the soft cost
+    def test_a_label_with_its_own_places_takes_only_those(self):
+        bounds = lb.Box(0, 0, 200, 100)
+        a, b = lb.Box(110, 44, 30, 12), lb.Box(60, 44, 30, 12)
+        item = lb.Item(100, 50, 6, 30, 12, places=(a, b))
+        self.assertEqual(lb.place([item], bounds, [])[0], a)
+        self.assertEqual(lb.place([item], bounds, [a])[0], b)  # the next of its own places
+        self.assertIsNone(lb.place([item], bounds, [a, b], drop=True)[0])  # never anywhere else
+        bare = lb.Item(100, 50, 6, 30, 12)
+        self.assertIsNotNone(lb.place([bare], bounds, [])[0])  # no list: the usual places
+        none = lb.Item(100, 50, 6, 30, 12, places=())
+        self.assertIsNone(lb.place([none], bounds, [])[0])  # an empty list of its own: no place
+
+
+class OwnershipRuleTests(unittest.TestCase):
+    """A number belongs to one ring only if it is clearly closer to it than to any other:
+    every other ring at least OWN_RATIO times as far, and OWN_MARGIN px farther."""
+
+    def test_distance_from_a_box_to_a_point(self):
+        box = lb.Box(10, 0, 10, 10)
+        self.assertEqual(lb.distance(box, 0, 5), 10)
+        self.assertEqual(lb.distance(box, 15, 5), 0)  # inside
+        self.assertEqual(lb.distance(box, 23, 14), 5)  # off a corner
+
+    def test_the_rule_and_its_margin(self):
+        self.assertEqual((lb.OWN_RATIO, lb.OWN_MARGIN), (2.0, 6.0))
+        box = lb.Box(8, -6, 20, 12)  # right of a ring at the origin, 8 px off it
+        self.assertTrue(lb.owns(box, (0, 0), [(60, 0)]))
+        self.assertFalse(lb.owns(box, (0, 0), [(43, 0)]))  # 15 px off: not twice as far
+        self.assertTrue(lb.owns(box, (0, 0), [(44, 0)]))  # 16 px: twice as far
+        near = lb.Box(1, -6, 20, 12)  # 1 px off its ring
+        self.assertFalse(lb.owns(near, (0, 0), [(27, 0)]))  # 6 px off the other: margin 6
+        self.assertTrue(lb.owns(near, (0, 0), [(28, 0)]))  # 7 px: 1 + 6
+        between = lb.Box(20, -6, 20, 12)  # half way from one ring to the next
+        self.assertFalse(lb.owns(between, (0, 0), [(60, 0)]))
+        self.assertFalse(lb.owns(between, (60, 0), [(0, 0)]))  # it belongs to neither
+
+    def test_the_index_agrees_with_the_rule_everywhere(self):
+        centres = [((k * 37) % 300 + 0.5, (k * 53) % 200 + 0.25) for k in range(120)]
+        index = lb.CentreIndex(centres)
+        checked = owned = 0
+        for k, (cx, cy) in enumerate(centres):
+            for dx, dy in ((8, -6), (-28, -6), (-10, -20), (-10, 8), (30, 30)):
+                box = lb.Box(cx + dx, cy + dy, 20, 12)
+                others = [c for j, c in enumerate(centres) if j != k]
+                want = lb.owns(box, (cx, cy), others)
+                self.assertEqual(index.owns(box, k), want, (k, dx, dy))
+                checked += 1
+                owned += want
+        self.assertEqual(checked, 600)
+        self.assertTrue(0 < owned < checked)  # both answers were met
+
+    def test_a_crowd_of_rings_costs_bounded_work_and_prints_nothing_unsure(self):
+        centres = [(100.0 + (k % 3) * 0.1, 100.0) for k in range(5000)]
+        index = lb.CentreIndex(centres)
+        answers = [index.owns(lb.Box(108, 94, 20, 12), k) for k in range(5000)]
+        self.assertFalse(any(answers))
+        self.assertLessEqual(index.tests, lb.CentreIndex.BUDGET + 5000)
 
 
 class CrowdTests(unittest.TestCase):
@@ -261,6 +308,31 @@ class FitTests(DemoMapCase):
         self.assertGreaterEqual(bottom, bar[1])  # room for the bar below the plan
         self.assertTrue(top >= 8)
 
+    def test_the_fit_takes_the_biggest_zoom_that_clears_the_banner_note_and_bar(self):
+        _win, tab = self.window(WINDOWS[0])
+        self.assertTrue(tab.set_planning(True))
+        view, s = tab.view, tab.view.survey
+        font = view.font()
+        bar = sv.scale_bar_size(s, 1.0, font)
+        for w, h in ((1700, 500), (520, 500), (900, 700)):
+            with self.subTest(view=(w, h)):
+                vp = Viewport()
+                view.fit_viewport(vp, w, h)
+                plan = QRectF(vp.ox, vp.oy, s.plan.width * vp.zoom, s.plan.height * vp.zoom)
+                head = spv.banner_box(font, 1.0).united(
+                    spv.hidden_note_box(font, 1.0, spv.HIDDEN_WORST, w)
+                )
+                self.assertFalse(plan.intersects(head), (w, h))
+                lay = sv.scale_bar_layout(s, vp, QSize(w, h), 1.0, font, [], ("bl",))
+                self.assertFalse(plan.intersects(QRectF(lay.box.x, lay.box.y, lay.box.w,
+                                                        lay.box.h)))  # fmt: skip
+                both = Viewport()  # the plan between a strip for each: never better
+                both.fit(s.plan.width, s.plan.height, w, h, top=head.bottom() + 8,
+                         bottom=12 + bar[1] + 4)  # fmt: skip
+                self.assertGreaterEqual(vp.zoom, both.zoom - 1e-9)
+                if w == 1700:  # a wide view: the banner sits beside the plan, no strip needed
+                    self.assertGreater(vp.zoom, both.zoom * 1.05)
+
     def test_the_scale_bar_moves_to_a_corner_with_no_point_in_it(self):
         _win, tab = self.window(WINDOWS[0])
         s = tab.view.survey
@@ -296,12 +368,13 @@ class Recorder:
 
 
 class HiddenLabelTests(DemoMapCase):
-    """Labels that find no room are left off the screen, and the map says so (#26 round 2)."""
+    """Numbers that find no clear place are not printed; the map says how many, and that the
+    ring still shows every error (#26 round 4)."""
 
     planning = PlanningMapTests.planning
     grab_labels = PlanningMapTests.grab_labels
 
-    def spy_note(self, tab):
+    def spy_note(self, tab, grab=None):
         notes = []
         real = spv.paint_hidden_note
         with mock.patch.object(
@@ -309,55 +382,56 @@ class HiddenLabelTests(DemoMapCase):
             "paint_hidden_note",
             lambda p, st, text, ms, w=None: (notes.append(text), real(p, st, text, ms, w)),
         ):
-            labels = self.grab_labels(tab)
+            labels = self.grab_labels(tab) if grab is None else grab()
         return labels, notes
 
-    def test_the_largest_errors_choose_first_and_the_smallest_are_the_ones_hidden(self):
+    def test_the_largest_errors_choose_first_and_the_smallest_are_the_ones_not_printed(self):
         tab = self.planning(WINDOWS[0])
         view, state = tab.view, tab.planner.state
-        groups = spv.error_groups(state.walk)
+        rings = spv.error_rings(view.survey, state.walk)
         # distinct sizes, in an order that is not the order of the points
-        sizes = {n: float((k * 7) % len(groups) + 1) for k, (n, _t, _w) in enumerate(groups)}
+        sizes = {r.point: float((k * 7) % len(rings) + 1) for k, r in enumerate(rings)}
         entries = tuple(dataclasses.replace(e, error_db=sizes[e.point]) for e in state.walk.entries)
         walk = dataclasses.replace(state.walk, entries=entries)
         shown_state = dataclasses.replace(state, walk=walk)
-        with mock.patch.object(lb, "BUDGET", 0):  # room for the first label chosen only
+        with mock.patch.object(lb, "BUDGET", 0):  # room for the first number chosen only
             out = spv.plan_labels(
                 view.survey, shown_state, list(view.survey.walls), list(view.survey.virtual_aps),
                 dict(view.survey.wall_losses), view.vp, view.size(), 1.0, view.font(), [],
             )  # fmt: skip
         kept = [i for i, (_t, b) in enumerate(out.errors) if b is not None]
         self.assertEqual(len(kept), 1)
-        biggest = max(range(len(groups)), key=lambda i: sizes[groups[i][0]])
+        biggest = max(range(len(rings)), key=lambda i: sizes[rings[i].point])
         self.assertEqual(kept, [biggest])
-        self.assertEqual(out.hidden_errors, len(groups) - 1)
+        self.assertEqual(out.hidden_errors, len(rings) - 1)
 
-    def test_the_screen_says_how_many_error_numbers_are_hidden(self):
-        tab = self.planning(WINDOWS[0])
-        groups = spv.error_groups(tab.planner.state.walk)
-        with mock.patch.object(lb, "BUDGET", -1):  # the work budget is spent: none can be placed
-            labels, notes = self.spy_note(tab)
-        self.assertEqual(labels.hidden_errors, len(groups))
-        self.assertEqual(notes[-1], spv.hidden_text(len(groups), labels.hidden_walls))
-        view = tab.view
-        with mock.patch.object(lb, "BUDGET", -1):  # no walls drawn: only the numbers go
-            only = spv.plan_labels(
-                view.survey, tab.planner.state, [], list(view.survey.virtual_aps),
-                {}, view.vp, view.size(), 1.0, view.font(), [],
-            )  # fmt: skip
+    def test_the_note_says_how_many_are_not_printed_and_that_colour_shows_every_error(self):
         self.assertEqual(
-            only.note(), f"{len(groups)} error numbers hidden; hover a ring or zoom in"
+            spv.hidden_text(5, 0),
+            "5 error numbers not printed; ring colour and shape still show every error",
         )
-        # the control: with room, nothing is hidden and nothing is said
+        self.assertEqual(
+            spv.hidden_text(2, 3),
+            "2 error numbers and 3 wall losses not printed; ring colour and shape still "
+            "show every error",
+        )
+        self.assertEqual(spv.hidden_text(0, 3), "3 wall losses not printed; hover a wall")
+        self.assertEqual(spv.hidden_text(0, 0), "")
+        tab = self.planning(WINDOWS[0])
+        n = len(spv.error_rings(tab.survey, tab.planner.state.walk))
+        with mock.patch.object(lb, "BUDGET", -1):  # the work budget is spent: none is printed
+            labels, notes = self.spy_note(tab)
+        self.assertEqual(labels.hidden_errors, n)
+        self.assertEqual(notes[-1], spv.hidden_text(n, labels.hidden_walls))
+        # the control: with room the note is said only if something is not printed
         labels, notes = self.spy_note(tab)
         self.assertEqual(bool(notes), labels.hidden_errors > 0 or labels.hidden_walls > 0)
-        self.assertEqual(spv.hidden_text(0, 0), "")
 
     def test_the_note_is_drawn_in_the_banner_row_and_leaves_room_in_the_fit(self):
         tab = self.planning(WINDOWS[0])
         view = tab.view
         text = spv.hidden_text(5, 0)
-        img = QImage(700, 60, QImage.Format.Format_RGB32)
+        img = QImage(900, 60, QImage.Format.Format_RGB32)
         img.fill(QColor("#ffffff"))
         p = QPainter(img)
         rec = Recorder(p)
@@ -370,11 +444,6 @@ class HiddenLabelTests(DemoMapCase):
         banner = spv.banner_box(view.font(), 1.0)
         self.assertGreaterEqual(note.left(), banner.right())
         self.assertEqual(note.top(), banner.top())
-        s = view.survey
-        plan = QRectF(
-            view.vp.ox, view.vp.oy, s.plan.width * view.vp.zoom, s.plan.height * view.vp.zoom
-        )
-        self.assertFalse(plan.intersects(note.adjusted(0, 0, 0, 0)) and note.top() < plan.top())
         for size in WINDOWS:  # the worst note, in a view of each window's size
             v = self.planning(size).view
             sv_ = v.survey
@@ -382,33 +451,63 @@ class HiddenLabelTests(DemoMapCase):
             worst = spv.hidden_note_box(v.font(), 1.0, spv.HIDDEN_WORST, v.width())
             self.assertFalse(worst.intersects(pl), size)
             self.assertLessEqual(worst.right(), v.width(), size)  # wraps under the banner
-        self.assertFalse(plan.isNull())
 
-    def test_exports_and_the_report_picture_never_drop_an_error_number(self):
+    def test_the_png_export_keeps_rings_key_and_clear_numbers_and_says_what_is_not_printed(self):
         tab = self.planning(WINDOWS[0])
-        view, s = tab.view, tab.survey
-        n = len(spv.error_groups(tab.planner.state.walk))
-        seen = []
-        real = spv.plan_labels
+        view = tab.view
+        n = len(spv.error_rings(tab.survey, tab.planner.state.walk))
+        marks, keys, seen = [], [], []
+        real_mark, real_key = spv.paint_error_mark, spv.paint_error_key
+        real_labels = spv.plan_labels
 
-        def spy(*a, **k):
-            out = real(*a, **k)
-            seen.append(out)
-            return out
+        def labels_spy(*a, **k):
+            seen.append(real_labels(*a, **k))
+            return seen[-1]
 
-        with mock.patch.object(lb, "BUDGET", -1), mock.patch.object(spv, "plan_labels", spy):
-            pred = tab.planner.state.prediction
-            spv.render_prediction_image(s, None, pred, "strongest", 700, tab.planner.state.walk)
-            report_picture = seen.pop()
-            view.render_export()
-            png = seen.pop()
-            view.grab()  # the control: the same crowd on the screen does hide them
-            screen = seen.pop()
-        for name, out in (("report picture", report_picture), ("png export", png)):
-            self.assertEqual(len(out.errors), n, name)
-            self.assertEqual(out.hidden_errors, 0, name)
-            self.assertEqual(out.note(), "", name)
-        self.assertEqual(screen.hidden_errors, n)
+        def mark_spy(*a):
+            marks.append(a[2])
+            real_mark(*a)
+
+        with (
+            mock.patch.object(spv, "paint_error_mark", mark_spy),
+            mock.patch.object(spv, "paint_error_key", lambda *a: (keys.append(1), real_key(*a))[1]),
+            mock.patch.object(spv, "plan_labels", labels_spy),
+        ):
+            with mock.patch.object(lb, "BUDGET", -1):
+                _l, notes = self.spy_note(tab, view.render_export)
+        # every ring is in the picture, coloured by its class (the key draws one of each too)
+        self.assertEqual(len(marks), n + len(spv.ERROR_KEY) * len(keys))
+        self.assertTrue(keys, "the exported legend has no key to the rings")
+        self.assertEqual(seen[-1].hidden_errors, n)
+        self.assertTrue(notes[-1].startswith(f"{n} error numbers"), notes[-1])
+        # with room, the clear numbers are printed and the note counts only the rest
+        with mock.patch.object(spv, "plan_labels", labels_spy):
+            _l, notes = self.spy_note(tab, view.render_export)
+        out = seen[-1]
+        self.assertLess(out.hidden_errors, n)
+        self.assertGreater(n - out.hidden_errors, n // 3)
+        self.assertEqual(notes, [out.note()] if out.note() else [])
+
+    def test_the_report_picture_has_the_ring_key_and_says_what_is_not_printed(self):
+        tab = self.planning(WINDOWS[0])
+        s, st = tab.survey, tab.planner.state
+        keys, notes = [], []
+        real_key, real_note = spv.paint_error_key, spv.paint_hidden_note
+        with (
+            mock.patch.object(spv, "paint_error_key", lambda *a: (keys.append(1), real_key(*a))[1]),
+            mock.patch.object(
+                spv, "paint_hidden_note",
+                lambda p, sty, t, ms, w=None: (notes.append(t), real_note(p, sty, t, ms, w)),
+            ),
+            mock.patch.object(lb, "BUDGET", -1),
+        ):  # fmt: skip
+            img = spv.render_prediction_image(s, None, st.prediction, "strongest", 700, st.walk)
+        self.assertTrue(keys)
+        n = len(spv.error_rings(s, st.walk))
+        self.assertTrue(notes[-1].startswith(f"{n} error numbers"), notes[-1])
+        self.assertIn("not printed", notes[-1])
+        bare = spv.render_prediction_image(s, None, st.prediction, "strongest", 700)
+        self.assertGreater(img.height(), bare.height())  # the key has a strip of its own
 
     def test_a_wall_loss_is_beside_its_wall_inside_the_plan_or_left_off_and_said(self):
         for size in WINDOWS:
@@ -436,10 +535,7 @@ class HiddenLabelTests(DemoMapCase):
             tab = self.planning(WINDOWS[1])
             labels = self.grab_labels(tab)
         self.assertEqual(labels.hidden_walls, len(labels.walls))
-        self.assertIn("wall losses hidden", labels.note())
-        self.assertEqual(
-            spv.hidden_text(2, 3), "2 error numbers, 3 wall losses hidden; hover or zoom in"
-        )
+        self.assertIn("wall losses not printed", labels.note())
 
     def test_hovering_a_wall_reads_its_loss(self):
         tab = self.planning(WINDOWS[0])
@@ -449,111 +545,189 @@ class HiddenLabelTests(DemoMapCase):
         self.assertIn("Wall 1", tab.view.value_text_at(mx, my))
 
 
-class DemoOutcomeTests(DemoMapCase):
-    """What the demo planning map shows at each window size, pinned (no clocks)."""
+def expected_class(errors):
+    """The class a ring must show, written out from the thresholds (not from the code): the
+    largest absolute error, in whole dB rounded half away from zero."""
+    if not errors:
+        return "none"
+    worst = max(errors, key=abs)
+    db = int(abs(worst) + 0.5) * (1 if worst > 0 else -1)
+    if abs(db) <= 2:
+        return "close"
+    size = "large" if abs(db) >= 6 else "moderate"
+    return f"{'over' if db > 0 else 'under'}-{size}"
+
+
+class ErrorRingTests(DemoMapCase):
+    """Every ring shows the class of its largest error, every printed number belongs to one
+    ring beyond doubt, and nothing is printed between two rings (#26 round 4)."""
 
     planning = PlanningMapTests.planning
     grab_labels = PlanningMapTests.grab_labels
-    MIN_SHOWN = {(1120, 760): 0.95, (1024, 750): 0.75, (960, 640): 0.75}
+    SIZES = ((1120, 760), (960, 640), (1024, 750))
 
-    def outcome(self, size):
-        tab = self.planning(size)
-        labels = self.grab_labels(tab)
-        view = tab.view
-        groups = spv.error_groups(tab.planner.state.walk)
-        font = spv._bold(view.font(), 10, 1.0)
-        rings = [QPointF_(view, tab, n) for n, _t, _w in groups]
-        return tab, labels, groups, font, rings
+    def centres(self, tab):
+        rings = spv.error_rings(tab.survey, tab.planner.state.walk)
+        return rings, [tab.view.vp.to_screen(r.x, r.y) for r in rings]
 
-    def test_most_error_numbers_and_all_wall_losses_show_where_they_fit(self):
-        for size in WINDOWS:
-            with self.subTest(window=size):
-                _tab, labels, groups, _f, _r = self.outcome(size)
-                shown = len(groups) - labels.hidden_errors
-                self.assertGreaterEqual(shown / len(groups), self.MIN_SHOWN[size], (size, shown))
-        _tab, labels, _g, _f, _r = self.outcome((1120, 760))
-        self.assertEqual(labels.hidden_walls, 0)
-
-    def violations(self, size, order_by=None):
-        """(violations, pairs met) for the demo at this window size. "Competes": a place the
-        hidden number could have used, where nothing but shown error numbers is in the way; a
-        shown number there must not be smaller than the hidden one. `order_by` replaces the
-        sizes the placement is ordered by (the true sizes are always the ones judged)."""
-        if order_by is None:
-            tab, labels, groups, font, rings = self.outcome(size)
-        else:
-            real = spv.error_groups
-            fake = lambda w: [(n, t, order_by(x)) for n, t, x in real(w)]  # noqa: E731 - test double
-            with mock.patch.object(spv, "error_groups", fake):
-                tab, labels, groups, font, rings = self.outcome(size)
-            groups = real(tab.planner.state.walk)  # judged by the true sizes
-        view = tab.view
-        bounds = lb.Box(0, 0, view.width(), view.height())
-        solid = [lb.Box(c[0] - 4.75, c[1] - 4.75, 9.5, 9.5) for c in rings]
-        sel = tab.planner.state.sel_ap
-        for i, a in enumerate(view.survey.virtual_aps):  # the marker and its selection ring
-            half = 7 + (6 if i == sel else 1.5)
-            solid.append(
-                lb.Box(*(v - half for v in view.vp.to_screen(a.x, a.y)), 2 * half, 2 * half)
-            )
-        solid += [b for _t, b in labels.aps]
-        # the banner, the room kept for the note beside it, and the scale bar
-        for r in (
-            spv.banner_box(view.font(), 1.0),
-            spv.hidden_note_box(view.font(), 1.0, spv.HIDDEN_WORST, view.width()),
-        ):
-            solid.append(lb.Box(r.x(), r.y(), r.width(), r.height()).inflated(2))
-        bar = sv.scale_bar_layout(
-            view.survey, view.vp, view.size(), 1.0, view.font(),
-            view._avoid_points(), sv.BAR_CORNERS[:-1],
-        )  # fmt: skip
-        solid.append(bar.box)
-        solid += [b for _t, b in labels.walls.values() if b is not None]
-        items = [
-            spv._text_item(font, t, c[0], c[1], 4.75, 1.0, tight=True)
-            for (_n, t, _w), c in zip(groups, rings, strict=True)
-        ]
-        found, met = [], 0
-        for h, (_t, hbox) in enumerate(labels.errors):
-            if hbox is not None:
+    def ownership_failures(self, labels, centres):
+        bad = []
+        for k, (text, box) in enumerate(labels.errors):
+            if box is None:
                 continue
-            for c in lb.candidates(items[h], 0.5):
-                if c.outside_area(bounds) or any(c.overlaps(x) for x in solid):
-                    continue
-                in_the_way = [
-                    s_
-                    for s_, (_t2, sbox) in enumerate(labels.errors)
-                    if sbox is not None and c.overlaps(sbox)
-                ]
-                if not in_the_way:
-                    found.append((groups[h][1], "nothing"))  # a free place: it was not used
-                    continue
-                met += 1
-                if all(groups[s_][2] < groups[h][2] for s_ in in_the_way):
-                    # only smaller numbers hold the place: the larger one should have it
-                    found.append((groups[h][1], groups[in_the_way[0]][1]))
-        return found, met
+            others = [c for j, c in enumerate(centres) if j != k]
+            if not lb.owns(box, centres[k], others, lb.OWN_MARGIN):
+                bad.append((k, text))
+        return bad
 
-    def test_no_hidden_error_is_larger_than_a_shown_one_it_competes_with(self):
-        met = 0
-        for size in WINDOWS:
+    def test_every_printed_number_belongs_to_its_own_ring_beyond_doubt(self):
+        for size in self.SIZES:
             with self.subTest(window=size):
-                found, n = self.violations(size)
-                met += n
-                self.assertEqual(found, [])
-        self.assertGreater(met, 0, "the guard never met a competing pair")
+                tab = self.planning(size)
+                labels = self.grab_labels(tab)
+                rings, centres = self.centres(tab)
+                self.assertEqual(len(labels.errors), len(rings))
+                printed = [b for _t, b in labels.errors if b is not None]
+                self.assertGreaterEqual(len(printed), 5, size)  # collected: some numbers do print
+                self.assertEqual(self.ownership_failures(labels, centres), [])
+                self.assertEqual(lb.overlapping_pairs(labels.all_boxes()), [])
 
-    def test_the_competition_guard_bites_when_the_smallest_go_first(self):
-        total = []
-        for size in WINDOWS:
-            found, _n = self.violations(size, order_by=lambda x: 100.0 - x)
-            total += found
-        self.assertTrue(total, "placing the smallest first was not caught")
+    def test_the_ownership_check_bites_on_a_number_between_two_rings(self):
+        tab = self.planning(self.SIZES[0])
+        labels = self.grab_labels(tab)
+        _rings, centres = self.centres(tab)
+        moved = []
+        for k, (text, box) in enumerate(labels.errors):
+            if box is None:
+                continue
+            cx, cy = centres[k]
+            nx, ny = min((c for j, c in enumerate(centres) if j != k),
+                         key=lambda c: (c[0] - cx) ** 2 + (c[1] - cy) ** 2)  # fmt: skip
+            mx, my = (cx + nx) / 2, (cy + ny) / 2  # half way to the nearest other ring
+            moved.append((text, lb.Box(mx - box.w / 2, my - box.h / 2, box.w, box.h)))
+        self.assertTrue(moved)
+        fake = spv.PlanLabels(errors=moved)
+        self.assertEqual(len(self.ownership_failures(fake, centres)), len(moved))
 
+    def test_every_ap_label_belongs_to_its_own_marker_or_is_its_number(self):
+        for size in self.SIZES:
+            with self.subTest(window=size):
+                tab = self.planning(size)
+                labels = self.grab_labels(tab)
+                aps = tab.survey.virtual_aps
+                cs = [tab.view.vp.to_screen(a.x, a.y) for a in aps]
+                self.assertEqual(len(labels.aps), len(aps))
+                for i, (text, box) in enumerate(labels.aps):
+                    others = [c for j, c in enumerate(cs) if j != i]
+                    self.assertTrue(lb.owns(box, cs[i], others, lb.OWN_MARGIN), (i, text))
+                    self.assertIn(text, (spv.ap_label(i, aps[i]), str(i + 1)))
+        # a crowd where only a short label fits beside its own marker: the number alone goes
+        font = QFont()
+        centres = [QPointF(100, 50), QPointF(160, 50)]
+        # a band 24 px tall, closed on the left and 14 px from the marker's right side
+        walls_off = [lb.Box(0, 0, 300, 38), lb.Box(0, 62, 300, 40), lb.Box(0, 38, 86, 24),
+                     lb.Box(125, 38, 25, 24)]  # fmt: skip
+        got = spv._place_aps(["1 A long name", "2 B"], centres, lb.Box(0, 0, 300, 100),
+                             walls_off, font, 1.0)  # fmt: skip
+        self.assertEqual(got[0][0], "1")  # the name has no free place that is its own
+        self.assertTrue(lb.owns(got[0][1], (100, 50), [(160, 50)]))
 
-def QPointF_(view, tab, n):
-    pt = tab.survey.points[n]
-    return view.vp.to_screen(pt.x, pt.y)
+    def test_a_number_sits_its_gap_off_its_ring_at_one_of_its_eight_places(self):
+        tab = self.planning(self.SIZES[0])
+        labels = self.grab_labels(tab)
+        _rings, centres = self.centres(tab)
+        d = spv.MARK_OUTER + spv.NUMBER_GAP
+        self.assertEqual((spv.MARK_OUTER, spv.NUMBER_GAP), (7.0, 2.0))
+        seen = 0
+        for k, (_t, box) in enumerate(labels.errors):
+            if box is None:
+                continue
+            got = lb.distance(box, *centres[k])
+            self.assertTrue(abs(got - d) < 0.01 or abs(got - d * 2**0.5) < 0.01, got)
+            seen += 1
+        self.assertGreater(seen, 0)
+
+    def test_every_ring_shows_the_class_of_its_largest_error(self):
+        for size in self.SIZES[:2]:
+            with self.subTest(window=size):
+                tab = self.planning(size)
+                walk, view = tab.planner.state.walk, tab.view
+                drawn = {}
+
+                def spy(p, c, cls, style, ms, drawn=drawn, real=spv.paint_error_mark):
+                    drawn[(round(c.x(), 3), round(c.y(), 3))] = cls
+                    real(p, c, cls, style, ms)
+
+                with mock.patch.object(spv, "paint_error_mark", spy):
+                    view.grab()
+                by_point = {}
+                for e in walk.entries:
+                    by_point.setdefault(e.point, []).append(e.error_db)
+                self.assertEqual(len(by_point), 51)
+                self.assertEqual(len(drawn), 51)
+                for n, errs in by_point.items():
+                    sx, sy = view.vp.to_screen(tab.survey.points[n].x, tab.survey.points[n].y)
+                    self.assertEqual(drawn[(round(sx, 3), round(sy, 3))], expected_class(errs), n)
+                self.assertGreater(len(set(drawn.values())), 3)  # the demo meets most classes
+
+    def test_several_virtual_aps_at_one_point_show_the_largest_and_list_all(self):
+        s = syn.demo_survey()
+        pe = spv.pr.PointError
+        walk = spv.pr.WalkError((pe(0, 0, -60, -59.0, 1.0), pe(0, 1, -60, -68.4, -8.4)),
+                                None, (), 0, 2, 0, len(s.points))  # fmt: skip
+        ring = spv.error_rings(s, walk)[0]
+        self.assertEqual((ring.cls, ring.text), ("under-large", "-8"))
+        self.assertEqual(expected_class([1.0, -8.4]), "under-large")
+        detail = spv.ring_detail(ring)
+        self.assertIn("+1 dB against virtual AP 1", detail)
+        self.assertIn("-8 dB against virtual AP 2", detail)
+
+    def test_the_classes_follow_the_thresholds(self):
+        for err, want in ((0.0, "close"), (2.49, "close"), (-2.5, "under-moderate"),
+                          (5.49, "over-moderate"), (5.5, "over-large"), (-6.0, "under-large"),
+                          (None, "none"), (float("nan"), "none")):  # fmt: skip
+            self.assertEqual(spv.error_class(err), want, err)
+            if err is not None and err == err:
+                self.assertEqual(expected_class([err]), want, err)
+        self.assertEqual(spv.error_text(-0.3), "0")
+        self.assertEqual(spv.error_text(5.5), "+6")
+
+    def test_a_ring_with_no_value_looks_different_from_a_zero_error(self):
+        style = SceneStyle(False, QColor("#ffffff"), QColor("#666666"), QColor("#0f6cbd"))
+        pics = {}
+        for cls in ("close", "none"):
+            img = QImage(40, 40, QImage.Format.Format_RGB32)
+            img.fill(QColor("#9dc8f7"))
+            p = QPainter(img)
+            spv.paint_error_mark(p, QPointF(20, 20), cls, style, 1.0)
+            p.end()
+            pics[cls] = img
+        self.assertNotEqual(pics["close"], pics["none"])
+        s = syn.demo_survey()
+        pe = spv.pr.PointError
+        walk = spv.pr.WalkError((pe(0, 0, -60, -60.0, 0.0),), None, (), 1, 1, 0, len(s.points))
+        rings = spv.error_rings(s, walk)
+        self.assertEqual(rings[0].cls, "close")
+        self.assertEqual({r.cls for r in rings[1:]}, {"none"})  # the points not heard
+        self.assertEqual(len(rings), len(s.points))
+        self.assertIn("no error", spv.ring_detail(rings[1]))
+
+    def test_every_colour_class_has_a_key_entry_and_the_screen_legend_draws_it(self):
+        self.assertEqual([c for c, _l in spv.ERROR_KEY],
+                         ["over-large", "over-moderate", "close", "under-moderate",
+                          "under-large", "none"])  # fmt: skip
+        img = QImage(1100, 90, QImage.Format.Format_RGB32)
+        img.fill(QColor("#ffffff"))
+        p = QPainter(img)
+        rec = Recorder(p)
+        style = SceneStyle(False, QColor("#fff"), QColor("#666"), QColor("#06f"))
+        s = syn.demo_survey()
+        kind = spv.pr.PREDICT_STRONGEST
+        spv.paint_prediction_legend(rec, QRectF(0, 0, 1100, 90), kind, s, style, None, 1, 1,
+                                    with_errors=True)  # fmt: skip
+        p.end()
+        for _c, label in spv.ERROR_KEY:
+            self.assertIn(label, rec.texts)
 
 
 class CompareLabelTests(unittest.TestCase):
