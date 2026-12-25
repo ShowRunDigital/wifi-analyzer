@@ -883,7 +883,7 @@ class SurveyView(QWidget):
                     found.append(
                         (d * 1.5 / self.vp.zoom, f"Wall {n + 1}: {w.material}, {loss:g} dB")
                     )
-            for ring in _spv().error_rings(self.survey, self.plan.walk):
+            for ring in _spv().error_rings(self.survey, self.plan.shown_walk):
                 found.append(
                     (math.hypot(ring.x - x, ring.y - y) * 1.5, _spv().ring_detail(ring))
                 )  # an AP marker wins where it sits on a ring
@@ -1044,7 +1044,7 @@ class SurveyView(QWidget):
             _spv().paint_prediction_legend(
                 p, rect, self.plan.layer, s, style, self.plan.prediction, len(s.walls),
                 len(s.virtual_aps),
-                bool(_spv().error_rings(s, self.plan.walk)),
+                bool(_spv().error_rings(s, self.plan.shown_walk)),
             )  # fmt: skip
         elif self.diff_kind is not None and self.comparison is not None:
             _scv().paint_diff_legend(p, rect, self.comparison, self.diff_kind, style)
