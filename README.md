@@ -348,6 +348,12 @@ coverage (planning)" section only when the survey has a scale and at least one v
   drag an AP to move it, or type its position), Add AP, Delete (key or button) and Undo
   (Ctrl+Z; planning edits and point edits have separate undo lists, and planning mode undoes
   planning edits; it remembers the last 500 planning edits). At most 400 walls and 32 virtual APs; adding more is refused with a message.
+- **Compare with my walk.** The planning map shows only walls, virtual APs and the predicted
+  coverage until you tick **Compare with my walk** on the planning panel. The box is off each
+  time and is not saved in the survey file; it is greyed out (the tooltip says why) when the
+  survey has no measured points or nothing is matched to compare. Ticked, the map shows the
+  error marks, their numbers, the key to them, the "not printed" note and the error in the
+  hover readout, and the exported PNG matches the screen. The PDF report always lists the errors.
 - **Compared with a measured walk.** Match a virtual AP to a measured radio (the list holds the
   radios of the AP inventory, grouped by the same assumption as everywhere else, so two radios
   that assumption cannot tell apart are one). Each point that heard the radio then shows the

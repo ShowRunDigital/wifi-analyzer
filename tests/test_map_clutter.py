@@ -194,10 +194,13 @@ class DemoMapCase(unittest.TestCase):
 
 
 class PlanningMapTests(DemoMapCase):
-    def planning(self, size):
+    def planning(self, size, compare=True):
+        """The planning tab; the tests of the error marks switch "Compare with my walk" on."""
         win, tab = self.window(size)
         self.assertTrue(tab.set_planning(True))
         wait_prediction(tab)
+        if compare:
+            tab.planner.compare.setChecked(True)
         APP.processEvents()
         return tab
 
@@ -1015,6 +1018,133 @@ class LegendSwatchTests(unittest.TestCase):
         src = scv.paint_diff_legend
         self.assertIn("style.surface", __import__("inspect").getsource(src))
         self.assertIsNotNone(tab_style)
+
+
+class CompareSwitchTests(DemoMapCase):
+    """ "Compare with my walk": off by default, the map shows only walls, APs and the
+    prediction; on, the error marks come back (#26)."""
+
+    planning = PlanningMapTests.planning
+
+    def spy(self, tab, fn):
+        """Run fn() and say which of the error drawings ran and what the labels placed."""
+        hits = {"marks": 0, "key": 0, "rings": 0, "notes": []}
+        real = {n: getattr(spv, n) for n in ("paint_errors", "paint_error_key", "plan_labels")}
+        real_note = spv.paint_hidden_note
+
+        def counted(name, key):
+            def call(*a):
+                hits[key] += 1
+                return real[name](*a)
+
+            return call
+
+        def labels(*a, **k):
+            out = real["plan_labels"](*a, **k)
+            hits["rings"] = max(hits["rings"], len(out.errors))
+            return out
+
+        def note(p, st, text, ms, w=None):
+            hits["notes"].append(text)
+            return real_note(p, st, text, ms, w)
+
+        with (
+            mock.patch.object(spv, "paint_errors", counted("paint_errors", "marks")),
+            mock.patch.object(spv, "paint_error_key", counted("paint_error_key", "key")),
+            mock.patch.object(spv, "paint_hidden_note", note),
+            mock.patch.object(spv, "plan_labels", labels),
+        ):
+            fn()
+        return hits
+
+    def paint_all(self, tab):
+        tab.view.grab()
+        tab.legend.grab()
+        tab.view.render_export()
+
+    def test_the_box_is_off_by_default_and_the_map_shows_no_error_drawing(self):
+        tab = self.planning(WINDOWS[0], compare=False)
+        box = tab.planner.compare
+        self.assertFalse(box.isChecked())
+        self.assertTrue(box.isEnabled())
+        self.assertTrue(tab.planner.state.walk.entries)  # there is something to hide
+        hits = self.spy(tab, lambda: self.paint_all(tab))
+        self.assertEqual((hits["marks"], hits["key"], hits["rings"]), (0, 0, 0))
+        self.assertFalse([t for t in hits["notes"] if "error" in t], hits["notes"])
+
+    def test_switching_it_on_restores_marks_numbers_key_and_note(self):
+        tab = self.planning(WINDOWS[0], compare=False)
+        tab.planner.compare.setChecked(True)
+        with mock.patch.object(lb, "BUDGET", -1):  # so that numbers are left off, and counted
+            hits = self.spy(tab, lambda: self.paint_all(tab))
+        self.assertGreater(hits["marks"], 0)
+        self.assertGreater(hits["key"], 0)
+        self.assertGreater(hits["rings"], 0)
+        self.assertTrue([t for t in hits["notes"] if "error numbers" in t], hits["notes"])
+
+    def test_the_hover_readout_has_no_error_text_when_off_and_has_it_when_on(self):
+        tab = self.planning(WINDOWS[0], compare=False)
+        st = tab.planner.state
+        ring = spv.error_rings(tab.survey, st.walk)[0]
+        view = tab.view
+        self.assertNotIn("error", view.value_text_at(ring.x, ring.y).lower())
+        self.assertNotIn("predicted minus measured", view.detail_at(ring.x, ring.y))
+        tab.planner.compare.setChecked(True)
+        self.assertIn("predicted minus measured", view.value_text_at(ring.x, ring.y))
+
+    def test_the_png_export_follows_the_screen(self):
+        tab = self.planning(WINDOWS[0], compare=False)
+        off = tab.view.render_export()
+        keys = self.spy(tab, tab.view.render_export)
+        self.assertEqual((keys["marks"], keys["key"]), (0, 0))
+        tab.planner.compare.setChecked(True)
+        on = tab.view.render_export()
+        keys = self.spy(tab, tab.view.render_export)
+        self.assertGreater(keys["marks"], 0)
+        self.assertGreater(keys["key"], 0)
+        self.assertNotEqual(off, on)
+
+    def test_the_report_picture_is_the_same_whatever_the_box_says(self):
+        tab = self.planning(WINDOWS[0], compare=False)
+        s, st = tab.survey, tab.planner.state
+        off = spv.render_prediction_image(s, None, st.prediction, "strongest", 700, st.walk)
+        tab.planner.compare.setChecked(True)
+        on = spv.render_prediction_image(s, None, st.prediction, "strongest", 700, st.walk)
+        self.assertEqual(off, on)
+        hits = self.spy(
+            tab,
+            lambda: spv.render_prediction_image(s, None, st.prediction, "strongest", 700, st.walk),
+        )
+        self.assertGreater(hits["marks"], 0)  # the report picture always has the marks
+        bare = spv.render_prediction_image(s, None, st.prediction, "strongest", 700)
+        self.assertNotEqual(off, bare)  # the picture does carry the marks (the check bites)
+
+    def test_walls_aps_and_the_banner_do_not_depend_on_the_box(self):
+        tab = self.planning(WINDOWS[0], compare=False)
+        seen = []
+        real = spv.paint_banner
+        with mock.patch.object(spv, "paint_banner", lambda *a: (seen.append(1), real(*a))[1]):
+            tab.view.grab()
+        self.assertTrue(seen)
+
+    def test_the_box_is_disabled_with_a_reason_when_there_is_nothing_to_compare(self):
+        tab = self.planning(WINDOWS[0], compare=True)
+        box, st = tab.planner.compare, tab.planner.state
+        self.assertTrue(st.compare)
+        for ap in tab.survey.virtual_aps:  # nothing matched: nothing to compare
+            tab.survey.replace_virtual_ap(
+                tab.survey.virtual_aps.index(ap), dataclasses.replace(ap, match_bssid=None)
+            )
+        tab.survey.dirty = False  # so that closing the window asks nothing
+        tab.planner.schedule()
+        self.assertFalse(box.isEnabled())
+        self.assertIn("Match a virtual AP", box.toolTip())
+        self.assertFalse(st.compare)  # disabled: the map shows no marks even if ticked
+
+    def test_the_box_is_not_saved_in_the_survey(self):
+        tab = self.planning(WINDOWS[0], compare=True)
+        self.assertNotIn("compare", repr(tab.survey).lower())
+        self.assertNotIn("compare", [f.name for f in dataclasses.fields(sm.Survey)])
 
 
 if __name__ == "__main__":

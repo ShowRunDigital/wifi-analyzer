@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFormLayout,
@@ -239,6 +240,16 @@ class PlanPanel(QWidget):
         col.addWidget(_label(pr.LIMITS_TEXT, muted=True))
 
         col.addWidget(_label("Prediction against the measured walk"))
+        self.compare = QCheckBox("Compare with my walk")
+        self.compare.setAccessibleName("Compare with my walk")
+        self.compare.toggled.connect(self._on_compare)
+        col.addWidget(self.compare)
+        col.addWidget(
+            _label(
+                "Shows where the prediction differs from what you measured.",
+                muted=True,
+            )
+        )
         self.summary = _label("", muted=True)
         col.addWidget(self.summary)
         self.errors = QPlainTextEdit()
@@ -743,6 +754,7 @@ class PlanPanel(QWidget):
                 else "Match a virtual AP to a measured radio to compare it with the walk."
             )
             self.errors.setPlainText("")
+            self._sync_compare()
             return
         self.summary.setText(pr.summary_text(walk))
         lines = []
@@ -754,6 +766,36 @@ class PlanPanel(QWidget):
                 f"{e.predicted_dbm:.0f} dBm, error {e.error_db:+.1f} dB"
             )
         self.errors.setPlainText("\n".join(lines))
+        self._sync_compare()
+
+    def compare_reason(self) -> str:
+        """Why the comparison cannot be shown, or an empty string when it can."""
+        s = self.survey
+        if not s.points:
+            return "This survey has no measured points to compare with."
+        if not any(a.match_bssid for a in s.virtual_aps):
+            return "Match a virtual AP to a measured radio to compare it with the walk."
+        walk = self.state.walk
+        if walk is not None and not walk.entries:
+            return "No matched radio was heard at a measured point, so there is nothing to compare."
+        return ""
+
+    def _sync_compare(self) -> None:
+        """Enable the box only when there is something to compare; the map shows marks only
+        when it is both ticked and enabled."""
+        reason = self.compare_reason()
+        self.compare.setEnabled(not reason)
+        self.compare.setToolTip(
+            reason or "Show the prediction error at each measured point on the map"
+        )
+        on = self.compare.isChecked() and not reason
+        if on != self.state.compare:
+            self.state.compare = on
+            self.tab.view.update()
+            self.tab.legend.update()
+
+    def _on_compare(self, _checked: bool) -> None:
+        self._sync_compare()
 
     def shutdown(self) -> None:
         self.runner.cancel()

@@ -66,6 +66,7 @@ class PlanState:
     layer: str = pr.PREDICT_STRONGEST
     prediction: pr.Prediction | None = None  # None until one for the current inputs exists
     walk: pr.WalkError | None = None
+    compare: bool = False  # "Compare with my walk": paint the error marks (never saved)
     sel_wall: int | None = None
     sel_ap: int | None = None
     wall_start: tuple[float, float] | None = None
@@ -73,6 +74,11 @@ class PlanState:
     drag: tuple[int, float, float] | None = None  # (virtual AP index, x, y) while it is dragged
     note: str = ""  # what to show instead of a prediction ("calculating...", "no scale")
     cache: dict = field(default_factory=dict)
+
+    @property
+    def shown_walk(self) -> pr.WalkError | None:
+        """The walk errors the map shows: none unless the comparison is switched on."""
+        return self.walk if self.compare else None
 
 
 AP_NAME_CHARS = 12  # a longer name is cut on the map; the whole of it is in the readout
@@ -554,7 +560,7 @@ def plan_labels(
         c = QPointF(*vp.to_screen(x, y))
         centres.append(c)
         fixed.append(_box(c, 7 * ms + (6 * ms if i == state.sel_ap else 1.5 * ms)))
-    rings = error_rings(survey, state.walk)
+    rings = error_rings(survey, state.shown_walk)
     spots = [vp.to_screen(r.x, r.y) for r in rings]
     fixed += [_box(QPointF(*c), MARK_OUTER * ms) for c in spots]
     out = PlanLabels()
@@ -781,7 +787,7 @@ def scene_over(
 ) -> Overlay:
     """The `over` hook of paint_scene for planning: walls, virtual APs, error marks, the
     banner, and a note saying how many numbers were not printed."""
-    walk = state.walk
+    walk = state.shown_walk
 
     def paint(p: QPainter, vp: Viewport, style: SceneStyle, size: QSize, ms: float) -> None:
         labels = plan_labels(
@@ -916,7 +922,7 @@ def render_prediction_image(
     under = prediction_under(
         pred, heat_for(pred, kind, survey, False), survey.plan.width, survey.plan.height
     )
-    state = PlanState(layer=kind, prediction=pred, walk=walk)
+    state = PlanState(layer=kind, prediction=pred, walk=walk, compare=True)  # report: always
     over = scene_over(
         survey, state, list(survey.walls), list(survey.virtual_aps), dict(survey.wall_losses),
         numbers_only=numbers_only,
