@@ -17,8 +17,8 @@ short TCP connections to a server you name and sends nothing over them.
 
 The window has a **side menu** on the left (Networks, Channels, Connection, Survey, Controller;
 Ctrl+1 to Ctrl+5, or the arrow keys once an entry has the focus) and a header with the page
-title, the scan status and **Scan now**. In a window narrower than 1128 px the menu shrinks to a
-column of icons (the names stay as tooltips). The colours, button, input, table and tab styles
+title, the scan status and **Scan now**. In a window narrower than 1128 px the menu moves,
+as icons, into the header (the names stay as tooltips), so the page keeps the full width. The colours, button, input, table and tab styles
 come from one theme module (`theme.py`) and follow the Windows light or dark setting, also
 while the program runs. Text is held to a 4.5:1 contrast ratio in both themes.
 
