@@ -369,11 +369,11 @@ def stylesheet(t: Tokens) -> str:
 QToolTip {{ background: {t.card}; color: {t.text}; border: 1px solid {t.line};
     padding: 4px 6px; }}
 QPushButton {{ background: {t.card}; color: {t.text}; border: 1px solid {t.line};
-    border-radius: 7px; padding: 0 12px; min-height: 28px; }}
+    border-radius: 7px; padding: 0 8px; min-height: 28px; }}
 QPushButton:hover {{ background: {t.soft}; }}
 QPushButton:pressed {{ background: {t.sel}; }}
 QPushButton:disabled {{ background: {t.soft}; color: {t.mute}; }}
-QPushButton:focus {{ border: 2px solid {t.accent}; padding: 0 11px; }}
+QPushButton:focus {{ border: 2px solid {t.accent}; padding: 0 7px; }}
 QPushButton:checked {{ background: {t.accent}; color: {t.onaccent}; border-color: {t.accent}; }}
 QPushButton:checked:hover {{ background: {t.accent_hover}; }}
 QPushButton:checked:focus {{ border: 2px solid {t.text}; }}
@@ -402,7 +402,7 @@ QTabBar::tab:hover {{ color: {t.text}; }}
 QTabBar::tab:selected {{ color: {t.text}; font-weight: 600; border-bottom: 2px solid {t.accent}; }}
 QTabBar:focus::tab:selected {{ background: {t.sel}; }}
 QTableView#networkTable {{ border: 0; }}
-QCheckBox, QRadioButton {{ spacing: 8px; }}
+QCheckBox, QRadioButton {{ spacing: 6px; }}
 """
 
 
@@ -453,15 +453,15 @@ class ThemeStyle(QProxyStyle):
         box = QRectF(box.center().x() - side / 2, box.center().y() - side / 2, side, side)
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        edge = t.accent if lit or hot else t.mute
+        edge = t.accent if lit or hot else t.mute  # disabled ones keep the shape, quietly
         fill = t.accent if lit else (t.card if enabled else t.soft)
-        painter.setPen(QPen(QColor(edge if enabled else t.line), 1.5))
+        painter.setPen(QPen(QColor(edge if enabled else t.mute), 1.5))
         painter.setBrush(QColor(fill))
         if radio:
             painter.drawEllipse(box)
         else:
-            painter.drawRoundedRect(box, 4, 4)
-        mark = QColor(t.onaccent if lit else t.text)
+            painter.drawRoundedRect(box, 2.5, 2.5)
+        mark = QColor(t.onaccent if lit else (t.text if enabled else t.mute))
         painter.setPen(QPen(mark, 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         c, w = box.center(), box.width()
         if radio and on:

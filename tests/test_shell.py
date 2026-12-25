@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QRadioButton,
     QScrollArea,
     QWidget,
 )
@@ -193,6 +194,65 @@ class ThemeStyleTests(unittest.TestCase):
             off = self.render(False, palette=pal)
             self.assertGreater(self.count(on, tokens.accent), 40, tokens.name)
             self.assertEqual(self.count(off, tokens.accent), 0, tokens.name)
+
+    def widget_box(self, img):
+        """The bounding box of the indicator: the first run of pixels unlike the background."""
+        bg = img.pixel(img.width() - 1, img.height() // 2)
+        xs = [x for x in range(17) for y in range(img.height()) if img.pixel(x, y) != bg]
+        ys = [y for x in range(17) for y in range(img.height()) if img.pixel(x, y) != bg]
+        self.assertTrue(xs, "nothing was drawn")
+        return min(xs), min(ys), max(xs), max(ys), bg
+
+    def draw_one(self, kind, tokens, state):
+        box = (QRadioButton if kind == "radio" else QCheckBox)("x")
+        self.addCleanup(box.deleteLater)
+        box.setStyle(theme.ThemeStyle())
+        box.setPalette(theme.palette_for(tokens))
+        if state == "partial":
+            box.setTristate(True)
+            box.setCheckState(Qt.CheckState.PartiallyChecked)
+        else:
+            box.setChecked(state in ("on", "on-disabled"))
+        box.setEnabled(not state.endswith("disabled"))
+        box.resize(box.sizeHint())
+        return box.grab().toImage()
+
+    def test_check_boxes_are_square_and_radio_buttons_round_in_every_state_and_theme(self):
+        seen = 0
+        for tokens in (theme.LIGHT, theme.DARK):
+            for state in ("off", "on", "partial", "off-disabled", "on-disabled"):
+                x0, y0, x1, y1, bg = self.widget_box(self.draw_one("check", tokens, state))
+                img = self.draw_one("check", tokens, state)
+                for cx, cy in (
+                    (x0 + 2, y0 + 2),
+                    (x1 - 2, y0 + 2),
+                    (x0 + 2, y1 - 2),
+                    (x1 - 2, y1 - 2),
+                ):
+                    self.assertNotEqual(img.pixel(cx, cy), bg, (tokens.name, state, "corner"))
+                seen += 1
+            x0, y0, x1, y1, bg = self.widget_box(self.draw_one("radio", tokens, "on"))
+            img = self.draw_one("radio", tokens, "on")
+            self.assertEqual(
+                img.pixel(x0 + 1, y0 + 1), bg, "a radio button is round: the corner is bare"
+            )
+        self.assertEqual(seen, 10)
+
+    def test_a_checked_box_shows_a_check_mark_and_a_partial_one_a_dash(self):
+        for tokens in (theme.LIGHT, theme.DARK):
+            on = self.draw_one("check", tokens, "on")
+            off = self.draw_one("check", tokens, "off")
+            part = self.draw_one("check", tokens, "partial")
+            mark = QColor(tokens.onaccent).rgb()
+            self.assertGreater(self.count(on, tokens.onaccent), 4, tokens.name)
+            self.assertNotEqual(on, part)
+            self.assertGreater(self.count(part, tokens.onaccent), 4)
+            self.assertNotEqual(mark, 0)
+
+    def test_a_disabled_box_still_has_a_visible_edge(self):
+        for tokens in (theme.LIGHT, theme.DARK):
+            img = self.draw_one("check", tokens, "off-disabled")
+            self.assertGreater(self.count(img, tokens.mute), 8, tokens.name)
 
     def test_focus_adds_an_accent_ring(self):
         plain = self.render(False)
@@ -804,6 +864,41 @@ class LayoutAtSmallestSizeTests(WindowCase):
             self.assertTrue(
                 inside.contains(top_left) and inside.contains(bottom_right), f"{label}: {w}"
             )
+
+    def buttons_clipped(self):
+        """Check boxes and buttons narrower than their own text needs."""
+        out = []
+        for w in self.win.centralWidget().findChildren(QAbstractButton):
+            if (
+                w.isVisible()
+                and w.width() < w.sizeHint().width()
+                and not isinstance(w, shell.NavButton)
+            ):
+                out.append((w.text(), w.width(), w.sizeHint().width()))
+        return out
+
+    def test_no_check_box_or_button_text_is_clipped_on_any_page_at_960_by_640(self):
+        pages = [(key, None) for key, _t, _i in shell.PAGES]
+        for index, (key, _extra) in enumerate(pages):
+            self.open_at(self.win.minimumSize(), index)
+            self.assertEqual(self.buttons_clipped(), [], key)
+        self.open_at(self.win.minimumSize(), 3)
+        tab = self.win.survey_tab
+        self.assertTrue(tab.set_planning(True))
+        settle()
+        names = [b.text() for b in self.win.centralWidget().findChildren(QAbstractButton)]
+        self.assertIn("Compare with my walk", names, "the planning check box is on show")
+        self.assertEqual(self.buttons_clipped(), [], "planning")
+        tab.set_planning(False)
+        tab.show_results()
+        settle()
+        self.assertEqual(self.buttons_clipped(), [], "results")
+
+    def test_the_clipping_check_bites_on_a_squeezed_button(self):
+        self.open_at(self.win.minimumSize(), 0)
+        self.win.export_btn.setFixedWidth(30)
+        settle()
+        self.assertEqual([c[0] for c in self.buttons_clipped()], ["Export CSV..."])
 
     def test_every_page_fits_at_960_by_640(self):
         for index, (key, _text, _icon) in enumerate(shell.PAGES):
