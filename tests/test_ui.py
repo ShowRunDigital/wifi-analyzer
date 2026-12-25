@@ -10,7 +10,7 @@ from unittest import mock
 
 from PySide6.QtCore import QEvent, QPointF, Qt
 from PySide6.QtGui import QMouseEvent, QTextDocument
-from PySide6.QtWidgets import QApplication, QLabel, QProxyStyle, QStatusBar, QStyle, QTabBar
+from PySide6.QtWidgets import QApplication, QLabel, QProxyStyle, QStatusBar, QStyle
 
 from qt_env import ensure_app
 from wifi_analyzer import __main__ as cli
@@ -162,12 +162,35 @@ class ConnectionCardTests(WindowCase):
         self.assertEqual(card.values["channel"].text(), "36")
         self.assertEqual(card.values["band"].text(), "5 GHz")  # from the scan, by BSSID
         self.assertIn("Mbps", card.values["rx"].text())
-        self.assertIn("unverified", card.captions["rx"].text())
+        self.assertEqual(card.notes["rx"].text(), "Unit unverified")
+        self.assertEqual(card.notes["tx"].text(), "Unit unverified")
 
     def test_disconnected_state(self):
         self.win._handle(("conn", ConnectionSample(time=1.0, connected=False, note="radio off")))
         self.assertEqual(self.win.card.ssid.text(), "Not connected")
         self.assertEqual(self.win.card.values["signal"].text(), "-")
+
+    def test_before_any_reading_the_card_says_it_is_waiting(self):
+        card = self.win.card
+        self.assertEqual(card.ssid.text(), "Waiting for data")
+        self.assertEqual(card.values["signal"].text(), "-")
+        self.assertEqual(card.notes["rx"].text(), "Unit unverified")
+
+    def test_a_failed_first_reading_points_at_the_message(self):
+        self.win._handle(("error", "conn", "windows_error", "No adapter"))
+        self.assertEqual(self.win.card.ssid.text(), "No connection data")
+        self.assertIn("message above", self.win.card.detail.text())
+        self.assertFalse(self.win.banner.isHidden())
+
+    def test_disconnected_card_keeps_the_reason_and_blanks_the_numbers(self):
+        self.win._handle(("conn", up(0.0, rssi_dbm=-50, channel=36, rx_kbps=866000)))
+        self.win._handle(("conn", ConnectionSample(time=2.0, connected=False, note="radio off")))
+        card = self.win.card
+        self.assertEqual(card.ssid.text(), "Not connected")
+        self.assertEqual(card.detail.text(), "radio off")
+        for key in ("signal", "channel", "rx", "tx"):
+            self.assertEqual(card.values[key].text(), "-", key)
+        self.assertEqual(card.notes["signal"].text(), "")
 
     def test_empty_networks_message(self):
         self.assertIn("Scanning", self.win.table_empty.text())
@@ -347,118 +370,6 @@ class ChannelColorTests(unittest.TestCase):
         g.set_records(self.records(names))
         got = {g._series_color(n).name() for n in names}
         self.assertEqual(len(got), 8)
-
-
-class TabBarTests(WindowCase):
-    def bar(self, palette):
-        bar = self.win.tabs.tabBar()
-        bar.setPalette(palette)
-        bar.resize(600, bar.sizeHint().height())
-        return bar
-
-    def test_the_window_uses_the_custom_tab_bar(self):
-        self.assertIsInstance(self.win.tabs.tabBar(), ui.TabBar)
-
-    def test_selected_tab_has_an_accent_underline_from_the_palette(self):
-        for pal in (theme.light_palette(), theme.dark_palette()):
-            bar = self.bar(pal)
-            for index in (0, 2):
-                self.win.tabs.setCurrentIndex(index)
-                img = bar.grab().toImage()
-                rect = bar.tabRect(index)
-                accent = pal.highlight().color().name()
-                under = img.pixelColor(rect.center().x(), rect.bottom() - 1).name()
-                self.assertEqual(under, accent, f"tab {index}")
-                other = bar.tabRect(1 if index != 1 else 0)
-                quiet = img.pixelColor(other.center().x(), other.bottom() - 1).name()
-                self.assertNotEqual(quiet, accent, "an unselected tab has no accent line")
-
-    def test_underline_color_follows_a_palette_change(self):
-        bar = self.bar(theme.light_palette())
-        rect = bar.tabRect(0)
-        light = bar.grab().toImage().pixelColor(rect.center().x(), rect.bottom() - 1).name()
-        bar.setPalette(theme.dark_palette())
-        dark = bar.grab().toImage().pixelColor(rect.center().x(), rect.bottom() - 1).name()
-        self.assertNotEqual(light, dark)
-
-    def test_selected_text_is_bolder_and_stronger_than_the_others(self):
-        for pal in (theme.light_palette(), theme.dark_palette()):
-            bar = self.bar(pal)
-            self.win.tabs.setCurrentIndex(1)
-            self.assertTrue(bar.tab_font(1).bold())
-            self.assertFalse(bar.tab_font(0).bold())
-            window = pal.window().color()
-            strong, quiet = bar.tab_text_color(1), bar.tab_text_color(0)
-            self.assertEqual(strong.name(), pal.windowText().color().name())
-            gap = abs(strong.lightnessF() - window.lightnessF())
-            self.assertGreater(gap - abs(quiet.lightnessF() - window.lightnessF()), 0.1)
-            self.assertGreater(abs(quiet.lightnessF() - window.lightnessF()), 0.3, "still legible")
-
-    def test_no_wash_behind_the_tabs(self):
-        for pal in (theme.light_palette(), theme.dark_palette()):
-            bar = self.bar(pal)
-            img = bar.grab().toImage()
-            far = img.pixelColor(bar.width() - 6, bar.height() // 2).name()
-            self.assertEqual(far, pal.window().color().name())
-
-    def style_tab_calls(self, bar):
-        style = TabRecorder()
-        bar.setStyle(style)
-        bar.resize(600, bar.sizeHint().height())
-        bar.grab()
-        return style.calls
-
-    def test_negative_case_a_plain_tab_bar_is_painted_by_the_style(self):
-        bar = QTabBar()
-        self.addCleanup(bar.deleteLater)
-        for name in ("a", "b"):
-            bar.addTab(name)
-        self.assertGreater(self.style_tab_calls(bar), 0, "the recorder must see style drawing")
-
-    def test_the_style_paints_no_strip_or_tab_shapes(self):
-        self.assertEqual(self.style_tab_calls(self.win.tabs.tabBar()), 0)
-
-    def test_keyboard_focus_is_visible(self):
-        bar = self.bar(theme.light_palette())
-        plain = bar.grab().toImage()
-        with mock.patch.object(bar, "hasFocus", return_value=True):
-            focused = bar.grab().toImage()
-        self.assertNotEqual(plain, focused)
-        rect = bar.tabRect(bar.currentIndex())
-        diff = [
-            (x, y)
-            for x in range(focused.width())
-            for y in range(focused.height())
-            if focused.pixel(x, y) != plain.pixel(x, y)
-        ]
-        self.assertTrue(diff)
-        self.assertTrue(all(rect.contains(x, y) for x, y in diff), "only the current tab changes")
-
-    def test_tabs_still_switch(self):
-        self.win.tabs.tabBar().setCurrentIndex(2)
-        self.assertEqual(self.win.tabs.currentIndex(), 2)
-
-
-class TabRecorder(QProxyStyle):
-    """Counts the style's own tab drawing (tab shapes and the base strip)."""
-
-    def __init__(self):
-        super().__init__("fusion")
-        self.calls = 0
-
-    def drawControl(self, element, option, painter, widget=None):
-        if element in (
-            QStyle.ControlElement.CE_TabBarTab,
-            QStyle.ControlElement.CE_TabBarTabShape,
-            QStyle.ControlElement.CE_TabBarTabLabel,
-        ):
-            self.calls += 1
-        super().drawControl(element, option, painter, widget)
-
-    def drawPrimitive(self, element, option, painter, widget=None):
-        if element == QStyle.PrimitiveElement.PE_FrameTabBarBase:
-            self.calls += 1
-        super().drawPrimitive(element, option, painter, widget)
 
 
 class FrameRecorder(QProxyStyle):

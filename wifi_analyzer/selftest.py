@@ -381,7 +381,7 @@ def _check_controller() -> str:
 
 def _check_window() -> str:
     """Build the main window (never shown), check the icon, and report the Qt style."""
-    from . import ui
+    from . import theme, ui
 
     app = ui.get_app()
     icon = ui.load_icon()
@@ -391,9 +391,12 @@ def _check_window() -> str:
     try:
         assert not win.windowIcon().isNull(), "window icon is empty"
         assert win.tabs.count() == 5, win.tabs.count()
+        assert [b.text() for b in win.menu.buttons] == [
+            win.tabs.tabText(i) for i in range(win.tabs.count())
+        ], "the side menu and the pages disagree"
     finally:
         win.close()
-    return f"style: {app.style().name()}"
+    return f"style: {theme.style_name(app)}"
 
 
 CHECKS: list[tuple[str, Callable[[], str | None]]] = [

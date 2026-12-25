@@ -1,9 +1,10 @@
-"""The Qt window. The only module (with graphs.py and theme.py) that imports PySide6.
+"""The Qt window. The only modules that import PySide6 are this one, shell.py, theme.py,
+graphs.py and the survey and controller pages.
 
 Parsing, sort keys, chart geometry, history and export logic live in other modules that are
 unit-tested. This file lays out widgets, runs the worker threads and shows what they return.
-Colors come from the palette, so the window follows Windows light and dark mode; no style
-or stylesheet is forced.
+Colors come from the theme tokens (theme.py) in light and dark; the program follows the
+Windows setting and switches live when it changes.
 """
 
 from __future__ import annotations
@@ -21,9 +22,9 @@ from typing import Any
 
 from PySide6.QtCore import (
     QAbstractTableModel,
-    QEvent,
     QModelIndex,
     QPersistentModelIndex,
+    QPointF,
     QRect,
     QRectF,
     QSize,
@@ -32,14 +33,14 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QCloseEvent,
-    QColor,
     QFont,
     QFontMetrics,
     QIcon,
-    QMouseEvent,
+    QKeySequence,
     QPainter,
     QPalette,
-    QPen,
+    QPolygonF,
+    QShortcut,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -47,9 +48,11 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
     QPushButton,
@@ -58,11 +61,9 @@ from PySide6.QtWidgets import (
     QStyle,
     QStyledItemDelegate,
     QStyleOptionViewItem,
-    QTabBar,
     QTableView,
     QTableWidget,
     QTableWidgetItem,
-    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -74,17 +75,28 @@ from .controller_ui import ControllerTab, MemoryStore
 from .graphs import ChannelGraph, SignalGraph
 from .monitor import MIN_SCAN_INTERVAL_S, ConnectionSample, History
 from .parse import ScanResult
+from .shell import (
+    GRID,
+    PAGES,
+    DetailPanel,
+    Rule,
+    SideMenu,
+    SummaryCards,
+    Surface,
+    TokenLabel,
+    make_chip,
+)
+from .shell import label as _label
 from .survey_ui import SurveyTab
 from .wlan_api import WlanError, open_location_settings
 
 SCAN_INTERVAL_S = 15.0
 POLL_INTERVAL_S = 2.0
 MAX_LOG_ROWS = 1000  # same as History's default event cap
-UNVERIFIED_RATE = "unit unverified, assumed kbps"
 APP_USER_MODEL_ID = "ShowRunDigital.WiFiAnalyzer"  # no spaces; groups the taskbar button
 ICON_PATH = Path(__file__).resolve().parent / "assets" / "app.ico"
-TAB_NAMES = ("networks", "channels", "connection", "survey", "controller")
-# pictures --screenshots writes besides one per tab (each in light and dark)
+TAB_NAMES = tuple(key for key, _text, _icon in PAGES)
+# pictures --screenshots writes besides one per page (each in light and dark)
 EXTRA_SHOTS = (
     "survey-results",
     "survey-compare",
@@ -93,8 +105,12 @@ EXTRA_SHOTS = (
     "survey-active-results",
 )
 DEMO_MEASURE_S = 1.0  # how long a demo measurement takes, so the progress shows
+ALL_BANDS = "All"
+ROW_HEIGHT = 5 * GRID
+CARD_PAGES = ("networks", "channels", "connection")  # pages with the summary cards
+COMPACT_BELOW = 141 * GRID  # narrower windows get the menu as an icon rail
+NAME_MIN_WIDTH = 21 * GRID  # the Network column never gets narrower than this
 _NO_PARENT = QModelIndex()  # default argument for model methods
-GRID = 8  # spacing unit in px; every margin and gap is a multiple of it
 
 
 def _s(value: object) -> str:
@@ -114,20 +130,35 @@ class Column:
     value: Callable[[parse.BssRecord], Any]  # sort value; None sorts last in either direction
     text: Callable[[parse.BssRecord], str]
     numeric: bool = False
+    drop_order: int = 0  # 0: always shown; else hidden when narrow, the highest number first
 
 
 COLUMNS: list[Column] = [
-    Column("ssid", "Network", 160, lambda r: r.ssid.lower(), lambda r: r.ssid),
-    Column("rssi", "Signal (dBm)", 144, lambda r: r.rssi_dbm, lambda r: str(r.rssi_dbm), True),
-    Column("channel", "Channel", 72, lambda r: r.channel, lambda r: _s(r.channel), True),
-    Column("band", "Band", 72, lambda r: r.band, lambda r: r.band),
-    Column("width", "Width (MHz)", 96, lambda r: r.width_mhz, lambda r: r.width_label or "-", True),
-    Column("bssid", "BSSID", 136, lambda r: r.bssid, lambda r: r.bssid),
-    Column("sta", "Stations", 72, lambda r: r.station_count, lambda r: _s(r.station_count), True),
+    Column("ssid", "Network", NAME_MIN_WIDTH, lambda r: r.ssid.lower(), lambda r: r.ssid),
     Column(
-        "util", "Util %", 64, lambda r: r.utilisation_pct, lambda r: _s(r.utilisation_pct), True
+        "rssi", "Signal (dBm)", 20 * GRID, lambda r: r.rssi_dbm, lambda r: str(r.rssi_dbm), True
     ),
-    Column("phy", "PHY", 112, lambda r: r.phy_type, lambda r: r.phy_type),
+    Column("channel", "Ch", 6 * GRID, lambda r: r.channel, lambda r: _s(r.channel), True),
+    Column("band", "Band", 8 * GRID, lambda r: r.band, lambda r: r.band),
+    Column(
+        "util",
+        "Util %",
+        8 * GRID,
+        lambda r: r.utilisation_pct,
+        lambda r: _s(r.utilisation_pct),
+        True,
+        drop_order=1,
+    ),
+    Column(
+        "sta",
+        "Clients",
+        8 * GRID,
+        lambda r: r.station_count,
+        lambda r: _s(r.station_count),
+        True,
+        drop_order=2,
+    ),
+    Column("phy", "Standard", 14 * GRID, lambda r: r.phy_type, lambda r: r.phy_type, drop_order=3),
 ]
 RSSI_COL = 1
 
@@ -142,10 +173,33 @@ def sort_records(
     return known + unknown
 
 
+def _address_key(text: str) -> str:
+    return text.lower().replace(":", "").replace("-", "")
+
+
+def matches_filter(rec: parse.BssRecord, text: str, band: str) -> bool:
+    """The Networks filter: a band (or All) and a text found in the name or the address
+    (BSSID), ignoring case and the : and - separators of the address."""
+    if band != ALL_BANDS and rec.band != band:
+        return False
+    needle = text.strip().lower()
+    if not needle:
+        return True
+    if needle in rec.ssid.lower() or needle in rec.bssid.lower():
+        return True
+    key = _address_key(needle)
+    return bool(key) and key in _address_key(rec.bssid)
+
+
 class NetworkModel(QAbstractTableModel):
+    """all_rows: every network in the current sort order. rows: those the filter shows."""
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.all_rows: list[parse.BssRecord] = []
         self.rows: list[parse.BssRecord] = []
+        self.filter_text = ""
+        self.band = ALL_BANDS
         self._sort = (RSSI_COL, Qt.SortOrder.DescendingOrder)
 
     def rowCount(self, parent: QModelIndex | QPersistentModelIndex = _NO_PARENT) -> int:
@@ -160,6 +214,8 @@ class NetworkModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.DisplayRole:
             return COLUMNS[section].heading
         if role == Qt.ItemDataRole.TextAlignmentRole and COLUMNS[section].numeric:
+            if section == RSSI_COL:  # the number and its bar read as one, from the left
+                return None
             return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         return None
 
@@ -177,177 +233,251 @@ class NetworkModel(QAbstractTableModel):
             return theme.tooltip_text(f"{rec.ssid}\n{rec.bssid}")
         return None
 
+    def _shown(self) -> list[parse.BssRecord]:
+        return [r for r in self.all_rows if matches_filter(r, self.filter_text, self.band)]
+
     def sort(self, column: int, order: Qt.SortOrder = Qt.SortOrder.AscendingOrder) -> None:
         self._sort = (column, order)
         self.layoutAboutToBeChanged.emit()
-        self.rows = sort_records(self.rows, COLUMNS[column], order == Qt.SortOrder.DescendingOrder)
+        self.all_rows = sort_records(
+            self.all_rows, COLUMNS[column], order == Qt.SortOrder.DescendingOrder
+        )
+        self.rows = self._shown()
         self.layoutChanged.emit()
 
     def set_records(self, records: list[parse.BssRecord]) -> None:
         column, order = self._sort
         self.beginResetModel()
-        self.rows = sort_records(
+        self.all_rows = sort_records(
             list(records), COLUMNS[column], order == Qt.SortOrder.DescendingOrder
         )
+        self.rows = self._shown()
         self.endResetModel()
 
+    def set_filter(self, text: str, band: str) -> None:
+        self.beginResetModel()
+        self.filter_text, self.band = text, band
+        self.rows = self._shown()
+        self.endResetModel()
 
-class SignalDelegate(QStyledItemDelegate):
-    """The number plus a bar, colored by level. The bar never carries meaning alone."""
+    @property
+    def filtered(self) -> bool:
+        return bool(self.filter_text.strip()) or self.band != ALL_BANDS
+
+
+class NetworkDelegate(QStyledItemDelegate):
+    """Paints a Networks row from tokens: name with the end of its address, the signal number
+    plus a bar coloured by level (the bar never carries the meaning alone), the other cells
+    as text. Selected rows get the selection fill and an accent edge; the row with the
+    keyboard focus gets an accent line under it."""
+
+    BAR_W = 12 * GRID
+    NUM_W = 4 * GRID
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
         opt = QStyleOptionViewItem(option)
         self.initStyleOption(opt, index)
-        text, opt.text = opt.text, ""
-        widget = opt.widget
-        style = widget.style() if widget is not None else QApplication.style()
-        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, widget)
-        rssi = index.data(Qt.ItemDataRole.UserRole)
-        selected = bool(opt.state & QStyle.StateFlag.State_Selected)
-        fg = opt.palette.color(
-            QPalette.ColorRole.HighlightedText if selected else QPalette.ColorRole.Text
-        )
-        area = opt.rect.adjusted(GRID, 0, -GRID, 0)
+        t = theme.tokens_for(opt.palette)
+        sf = QStyle.StateFlag
+        selected = bool(opt.state & sf.State_Selected)
+        hot = bool(opt.state & sf.State_MouseOver)
+        view = opt.widget
+        rect = QRectF(opt.rect)
         painter.save()
-        painter.setPen(fg)
-        painter.drawText(
-            QRect(area.left(), area.top(), 40, area.height()),
-            int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
-            text,
+        painter.fillRect(rect, t.color("sel" if selected else ("soft" if hot else "card")))
+        current = (
+            isinstance(view, QAbstractItemView)
+            and view.hasFocus()
+            and view.currentIndex().row() == index.row()
         )
-        track = QRectF(area.left() + 40 + GRID, area.center().y() - 3, area.width() - 40 - GRID, 6)
+        painter.fillRect(
+            QRectF(
+                rect.left(), rect.bottom() - (1.5 if current else 0.0), rect.width(), 1.0 + current
+            ),
+            t.color("accent" if current else "line"),
+        )
+        col = COLUMNS[index.column()]
+        area = rect.adjusted(GRID, 0, -GRID, 0)
+        painter.setPen(t.color("text"))
+        painter.setFont(opt.font)
+        flags = int(Qt.AlignmentFlag.AlignVCenter)
+        if col.id == "ssid":
+            if selected:
+                painter.fillRect(
+                    QRectF(rect.left(), rect.top(), 3, rect.height()), t.color("accent")
+                )
+            self._paint_name(painter, opt, index, area, t)
+        elif col.id == "rssi":
+            self._paint_signal(painter, opt, index, area, t)
+        else:
+            if col.numeric:
+                flags |= int(Qt.AlignmentFlag.AlignRight)
+            if col.id == "phy":
+                painter.setPen(t.color("mute"))
+            shown = opt.fontMetrics.elidedText(
+                str(index.data()), Qt.TextElideMode.ElideRight, int(area.width())
+            )
+            painter.drawText(area, flags, shown)
+        painter.restore()
+
+    def _paint_name(self, painter, opt, index, area, t) -> None:
+        rec = index.model().rows[index.row()]
+        tail = "..." + rec.bssid[-5:]
+        bold = QFont(opt.font)
+        bold.setBold(True)
+        small = QFont(opt.font)
+        small.setPointSizeF(small.pointSizeF() * 0.85)
+        fm_tail = QFontMetrics(small)
+        tail_w = fm_tail.horizontalAdvance(tail)
+        fm_bold = QFontMetrics(bold)
+        room = int(area.width())
+        name = fm_bold.elidedText(rec.ssid, Qt.TextElideMode.ElideRight, max(room - tail_w - 6, 24))
+        painter.setFont(bold)
+        painter.setPen(t.color("text"))
+        mid = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
+        painter.drawText(area, int(mid), name)
+        used = fm_bold.horizontalAdvance(name) + 6
+        if used + tail_w <= room:
+            painter.setFont(small)
+            painter.setPen(t.color("mute"))
+            painter.drawText(area.adjusted(used, 0, 0, 0), int(mid), tail)
+
+    def _paint_signal(self, painter, opt, index, area, t) -> None:
+        rssi = index.data(Qt.ItemDataRole.UserRole)
+        painter.setPen(t.color("text"))
+        bold = QFont(opt.font)
+        bold.setBold(True)
+        painter.setFont(bold)
+        painter.drawText(
+            QRectF(area.left(), area.top(), self.NUM_W, area.height()),
+            int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
+            str(index.data()),
+        )
+        track = QRectF(area.left() + self.NUM_W + GRID, area.center().y() - 3, self.BAR_W, 6)
+        if rssi is None or track.right() > area.right() + GRID:
+            track.setWidth(max(0.0, area.right() - track.left()))
         if track.width() > 8 and rssi is not None:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(theme.mix(fg, opt.palette.color(QPalette.ColorRole.Base), 0.18))
+            painter.setBrush(t.color("track"))
             painter.drawRoundedRect(track, 3, 3)
             frac = (rssi - chart.RSSI_MIN) / (chart.RSSI_MAX - chart.RSSI_MIN)
-            fill = QRectF(track.left(), track.top(), track.width() * min(1.0, max(0.0, frac)), 6)
-            painter.setBrush(theme.signal_color(rssi))
+            fill = QRectF(track.left(), track.top(), track.width() * min(1.0, max(0.08, frac)), 6)
+            painter.setBrush(t.color(theme.signal_tone(rssi)))
             painter.drawRoundedRect(fill, 3, 3)
+
+    def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
+        return QSize(COLUMNS[index.column()].width, ROW_HEIGHT)
+
+
+class SortHeader(QHeaderView):
+    """The Networks table heading: small capitals on the quiet fill, the sorted column in full
+    strength with an arrow (drawn here, so no image is needed)."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(Qt.Orientation.Horizontal, parent)
+        self.setSectionsClickable(True)
+        self.setHighlightSections(False)
+        self.setFixedHeight(4 * GRID)
+        self.setMouseTracking(True)
+
+    def paintSection(self, painter: QPainter, rect: QRect, logical: int) -> None:
+        t = theme.tokens_for(self.palette())
+        model = self.model()
+        here = self.isSortIndicatorShown() and self.sortIndicatorSection() == logical
+        painter.save()
+        painter.fillRect(rect, t.color("soft"))
+        painter.fillRect(rect.left(), rect.bottom(), rect.width(), 1, t.color("line"))
+        font = QFont(self.font())
+        font.setBold(True)
+        font.setPointSizeF(font.pointSizeF() * 0.85)
+        painter.setFont(font)
+        painter.setPen(t.color("text" if here else "mute"))
+        align = model.headerData(
+            logical, Qt.Orientation.Horizontal, Qt.ItemDataRole.TextAlignmentRole
+        )
+        flags = (
+            int(align) if align else int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        )
+        inner = rect.adjusted(GRID, 0, -GRID - (GRID if here else 0), 0)
+        text = str(model.headerData(logical, Qt.Orientation.Horizontal) or "").upper()
+        shown = painter.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, inner.width())
+        painter.drawText(inner, flags, shown)
+        if here:
+            cy = rect.center().y()
+            if flags & int(Qt.AlignmentFlag.AlignRight):  # the arrow sits at the cell's edge
+                cx = rect.right() - GRID - 3
+            else:  # or just after the left-aligned heading
+                cx = inner.left() + painter.fontMetrics().horizontalAdvance(shown) + GRID
+                cx = min(cx, rect.right() - GRID - 3)
+            down = self.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
+            dy = 2.5 if down else -2.5
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(t.color("text"))
+            painter.drawPolygon(
+                QPolygonF(
+                    [
+                        QPointF(cx - 3.5, cy - dy),
+                        QPointF(cx + 3.5, cy - dy),
+                        QPointF(cx, cy + dy),
+                    ]
+                )
+            )
         painter.restore()
 
 
-# ----------------------------------------------------------------------- small widgets
-def _label(text: str = "", scale: float = 1.0, bold: bool = False, muted: bool = False) -> QLabel:
-    label = QLabel(text)
-    label.setTextFormat(Qt.TextFormat.PlainText)  # SSIDs and errors are never markup
-    font = QFont(label.font())
-    if scale != 1.0:
-        font.setPointSizeF(font.pointSizeF() * scale)
-    font.setBold(bold)
-    label.setFont(font)
-    if muted:
-        label.setForegroundRole(QPalette.ColorRole.PlaceholderText)
-    return label
-
-
-class SignalBars(QWidget):
-    """Four bars; how many are lit and their color come from the signal level."""
+class NetworksTable(QTableView):
+    """The Networks table. When it is narrow it drops the least important columns (Standard,
+    then Clients, then Util %) rather than squeeze the network name; the selected-radio panel
+    still shows them."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.rssi: int | None = None
-        self.setFixedSize(40, 40)
+        self.setObjectName("networkTable")
+        self.setHorizontalHeader(SortHeader(self))
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setShowGrid(False)
+        self.setMouseTracking(True)
+        self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.verticalHeader().setVisible(False)
+        self.verticalHeader().setDefaultSectionSize(ROW_HEIGHT)
+        self.setItemDelegate(NetworkDelegate(self))
+        self.setAccessibleName("Networks")
+        self.setAccessibleDescription("Networks heard in the last scan. Select a row for details.")
 
-    def set_rssi(self, rssi: int | None) -> None:
-        self.rssi = rssi
-        self.update()
+    def setModel(self, model) -> None:  # fix the column sizes once there is a model
+        super().setModel(model)
+        hdr = self.horizontalHeader()
+        hdr.setStretchLastSection(False)
+        hdr.setMinimumSectionSize(4 * GRID)
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for i, c in enumerate(COLUMNS[1:], start=1):
+            hdr.setSectionResizeMode(i, QHeaderView.ResizeMode.Fixed)
+            self.setColumnWidth(i, c.width)
 
-    def paintEvent(self, _event: object) -> None:
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        pal = self.palette()
-        off = theme.mix(
-            pal.color(QPalette.ColorRole.WindowText), pal.color(QPalette.ColorRole.Window), 0.18
-        )
-        lit = theme.signal_level(self.rssi)
-        color = theme.signal_color(self.rssi)
-        p.setPen(Qt.PenStyle.NoPen)
-        for i in range(4):
-            h = 10 + i * 8
-            p.setBrush(color if i < lit else off)
-            p.drawRoundedRect(QRectF(2 + i * 10, 38 - h, 6, h), 2, 2)
-        p.end()
+    def shown_columns(self, width: int) -> list[str]:
+        """The ids of the columns that fit in `width` pixels."""
+        fixed = sum(c.width for c in COLUMNS[1:])
+        hidden: set[str] = set()
+        for c in sorted((c for c in COLUMNS if c.drop_order), key=lambda c: -c.drop_order):
+            if width - fixed < NAME_MIN_WIDTH:
+                fixed -= c.width
+                hidden.add(c.id)
+        return [c.id for c in COLUMNS if c.id not in hidden]
 
+    def fit_columns(self) -> None:
+        keep = self.shown_columns(self.viewport().width())
+        for i, c in enumerate(COLUMNS):
+            self.setColumnHidden(i, c.id not in keep)
 
-class Card(QFrame):
-    """A rounded panel drawn from the palette."""
-
-    def paintEvent(self, _event: object) -> None:
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        pal = self.palette()
-        base = pal.color(QPalette.ColorRole.Base)
-        edge = theme.mix(pal.color(QPalette.ColorRole.Text), base, 0.16)
-        p.setPen(QPen(edge, 1))
-        p.setBrush(base)
-        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), GRID, GRID)
-        p.end()
-
-
-class ConnectionCard(Card):
-    """The current connection, always visible above the tabs."""
-
-    STATS = (
-        ("signal", "Signal"),
-        ("channel", "Channel"),
-        ("band", "Band"),
-        ("rx", "Receive, unit unverified"),
-        ("tx", "Transmit, unit unverified"),
-    )
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        row = QHBoxLayout(self)
-        row.setContentsMargins(2 * GRID, 2 * GRID, 2 * GRID, 2 * GRID)
-        row.setSpacing(2 * GRID)
-        self.bars = SignalBars()
-        row.addWidget(self.bars)
-        names = QVBoxLayout()
-        names.setSpacing(GRID // 2)
-        self.ssid = _label("Waiting for data", 1.7, bold=True)
-        self.detail = _label("", muted=True)
-        self.ssid.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.detail.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        names.addWidget(self.ssid)
-        names.addWidget(self.detail)
-        row.addLayout(names, 1)
-        self.captions: dict[str, QLabel] = {}
-        self.values: dict[str, QLabel] = {}
-        for key, caption in self.STATS:
-            col = QVBoxLayout()
-            col.setSpacing(GRID // 2)
-            cap = _label(caption, 0.85, muted=True)
-            val = _label("-", 1.3, bold=True)
-            if key in ("rx", "tx"):
-                cap.setToolTip(f"Link rate from Windows ({UNVERIFIED_RATE})")
-            col.addWidget(cap)
-            col.addWidget(val)
-            col.addStretch(1)
-            self.captions[key], self.values[key] = cap, val
-            row.addLayout(col)
-
-    def show_sample(self, s: ConnectionSample | None, band: str | None) -> None:
-        if s is None:
-            return
-        if not s.connected:
-            self.ssid.setText("Not connected")
-            self.detail.setText(s.note or "No Wi-Fi connection right now")
-            self.bars.set_rssi(None)
-            for v in self.values.values():
-                v.setText("-")
-            return
-        self.ssid.setText(s.ssid or "(no name)")
-        self.detail.setText(f"Connected  |  {s.bssid or 'BSSID unknown'}")
-        self.bars.set_rssi(s.rssi_dbm)
-        est = " (estimated)" if s.rssi_estimated else ""
-        quality = "" if s.quality is None else f", {s.quality}%"
-        self.values["signal"].setText(f"{_s(s.rssi_dbm)} dBm{quality}{est}")
-        self.values["channel"].setText(_s(s.channel))
-        self.values["band"].setText(band or "-")
-        self.values["rx"].setText("-" if s.rx_kbps is None else f"{s.rx_kbps / 1000:.0f} Mbps")
-        self.values["tx"].setText("-" if s.tx_kbps is None else f"{s.tx_kbps / 1000:.0f} Mbps")
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.fit_columns()
 
 
 class Banner(QFrame):
@@ -368,115 +498,46 @@ class Banner(QFrame):
         row.addWidget(self.button)
 
     def paintEvent(self, _event: object) -> None:
+        t = theme.tokens_for(self.palette())
         p = QPainter(self)
-        pal = self.palette()
-        window = pal.color(QPalette.ColorRole.Window)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(theme.mix(theme.WARNING, window, 0.22))
+        p.setBrush(t.color("warn_bg"))
         p.drawRoundedRect(QRectF(self.rect()), GRID / 2, GRID / 2)
-        p.setBrush(theme.WARNING)
+        p.setBrush(t.color("warn"))
         p.drawRoundedRect(QRectF(0, 0, GRID / 2, self.height()), 2, 2)
         p.end()
 
 
-class TabBar(QTabBar):
-    """Tabs painted from the palette, so they look the same in every style.
-
-    The current tab has bold, full-strength text and an accent underline (the palette's
-    highlight color, which on Windows is the user's accent color). The others are quieter.
-    The bar is filled with the window color, so no strip shows behind the tabs.
-    """
+class Pages(QStackedWidget):
+    """The pages the side menu switches between. tabText() gives a page its menu text."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setDrawBase(False)
-        self.setExpanding(False)
-        self.setMouseTracking(True)
-        self._hover = -1
+        self.titles: list[str] = []
 
-    def tab_font(self, index: int) -> QFont:
-        font = QFont(self.font())
-        font.setBold(index == self.currentIndex())
-        return font
+    def add_page(self, page: QWidget, title: str) -> None:
+        self.titles.append(title)
+        self.addWidget(page)
 
-    def tab_text_color(self, index: int) -> QColor:
-        pal = self.palette()
-        text, window = (
-            pal.color(QPalette.ColorRole.WindowText),
-            pal.color(QPalette.ColorRole.Window),
-        )
-        if index == self.currentIndex():
-            return text
-        return theme.mix(text, window, 0.85 if index == self._hover else 0.68)
+    def tabText(self, index: int) -> str:
+        return self.titles[index]
 
-    def tabSizeHint(self, index: int) -> QSize:
-        bold = QFont(self.font())
-        bold.setBold(True)  # always size for bold, so selecting a tab does not shift the others
-        width = QFontMetrics(bold).horizontalAdvance(self.tabText(index))
-        return QSize(width + 4 * GRID, 5 * GRID)
-
-    def minimumTabSizeHint(self, index: int) -> QSize:
-        return self.tabSizeHint(index)
-
-    def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        hover = self.tabAt(event.position().toPoint())
-        if hover != self._hover:
-            self._hover = hover
-            self.update()
-        super().mouseMoveEvent(event)
-
-    def leaveEvent(self, event: QEvent) -> None:
-        self._hover = -1
-        self.update()
-        super().leaveEvent(event)
-
-    def paintEvent(self, _event: object) -> None:
-        pal = self.palette()
-        window, text = (
-            pal.color(QPalette.ColorRole.Window),
-            pal.color(QPalette.ColorRole.WindowText),
-        )
-        p = QPainter(self)
-        p.fillRect(self.rect(), window)
-        rule = theme.mix(text, window, 0.15)
-        p.fillRect(0, self.height() - 1, self.width(), 1, rule)
-        current = self.currentIndex()
-        for i in range(self.count()):
-            rect = self.tabRect(i)
-            p.setFont(self.tab_font(i))
-            p.setPen(self.tab_text_color(i))
-            p.drawText(
-                rect.adjusted(0, 0, 0, -3), int(Qt.AlignmentFlag.AlignCenter), self.tabText(i)
-            )
-            if i == current:
-                p.fillRect(
-                    rect.left() + GRID // 2,
-                    rect.bottom() - 2,
-                    rect.width() - GRID,
-                    3,
-                    pal.color(QPalette.ColorRole.Highlight),
-                )
-                if self.hasFocus():
-                    p.setPen(QPen(text, 1, Qt.PenStyle.DotLine))
-                    p.setBrush(Qt.BrushStyle.NoBrush)
-                    p.drawRect(rect.adjusted(GRID // 2, GRID // 2, -GRID // 2, -5))
-        p.end()
-
-
-class Tabs(QTabWidget):
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setTabBar(TabBar(self))
-        self.setDocumentMode(True)
+    def minimumSizeHint(self) -> QSize:
+        """The page shown, not the largest page: a stack would otherwise ask for the room of
+        its biggest page even while a small one is open."""
+        page = self.currentWidget()
+        return page.minimumSizeHint() if page is not None else super().minimumSizeHint()
 
 
 class StatusBar(QStatusBar):
     """A status bar without the divider lines some styles draw around each item."""
 
     def paintEvent(self, _event: object) -> None:
+        t = theme.tokens_for(self.palette())
         p = QPainter(self)
-        p.fillRect(self.rect(), self.palette().color(QPalette.ColorRole.Window))
+        p.fillRect(self.rect(), t.color("bg"))
+        p.fillRect(0, 0, self.width(), 1, t.color("line"))
         p.end()
 
 
@@ -504,6 +565,7 @@ class Placeholder(QStackedWidget):
 class MainWindow(QMainWindow):
     def __init__(self, source: Any, demo: bool = False, autostart: bool = True) -> None:
         super().__init__()
+        ensure_theme(get_app())
         self.source = source
         self.demo = demo
         self.records: list[parse.BssRecord] = []
@@ -512,6 +574,9 @@ class MainWindow(QMainWindow):
         self.latest: ConnectionSample | None = None
         self._scanned_once = False
         self._last_scan_started = 0.0
+        self._selected: str | None = None  # BSSID of the radio chosen in the table
+        self._restoring = False  # true while the table is rebuilt, so that is not a click
+        self._auto_selected = False
         self._q: queue.Queue[tuple] = queue.Queue()
         self._stop = threading.Event()
         self._scan_now = threading.Event()
@@ -520,7 +585,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("Wi-Fi Analyzer" + (" - DEMO (synthetic data)" if demo else ""))
         self.setWindowIcon(load_icon())
         self.setMinimumSize(960, 640)
-        self.resize(1120, 760)
+        self.resize(1200, 760)
         self._build()
         self._timer = QTimer(self)
         self._timer.setInterval(250)
@@ -535,28 +600,30 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ layout
     def _build(self) -> None:
         central = QWidget()
-        outer = QVBoxLayout(central)
+        outer = QHBoxLayout(central)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
-        outer.addWidget(self._build_header())
-        rule = QFrame()
-        rule.setFrameShape(QFrame.Shape.HLine)
-        rule.setFrameShadow(QFrame.Shadow.Plain)
-        outer.addWidget(rule)
+        self.menu = SideMenu(__version__, self.demo)
+        outer.addWidget(self.menu)
+        right = QVBoxLayout()
+        right.setContentsMargins(0, 0, 0, 0)
+        right.setSpacing(0)
+        right.addWidget(self._build_header())
 
         body = QVBoxLayout()
-        body.setContentsMargins(2 * GRID, 2 * GRID, 2 * GRID, GRID)
-        body.setSpacing(2 * GRID)
+        self.body_layout = body
+        body.setContentsMargins(3 * GRID, 2 * GRID, 3 * GRID, 2 * GRID)
+        body.setSpacing(3 * GRID // 2)
         self.banner = Banner()
         self.banner_text, self.banner_btn = self.banner.text, self.banner.button
         self.banner.hide()
         body.addWidget(self.banner)
-        self.card = ConnectionCard()
+        self.card = SummaryCards()
         body.addWidget(self.card)
-        self.tabs = Tabs()
-        self.tabs.addTab(self._build_networks(), "Networks")
-        self.tabs.addTab(self._build_channels(), "Channels")
-        self.tabs.addTab(self._build_connection(), "Connection")
+        self.tabs = Pages()
+        self.tabs.add_page(self._build_networks(), "Networks")
+        self.tabs.add_page(self._build_channels(), "Channels")
+        self.tabs.add_page(self._build_connection(), "Connection")
         self.survey_tab = SurveyTab(
             self._survey_scan,
             survey=syn.demo_survey() if self.demo else None,
@@ -564,92 +631,182 @@ class MainWindow(QMainWindow):
             conn_fn=self._survey_conn,
             latency_connector=syn.demo_connector if self.demo else None,
         )
-        self.tabs.addTab(self.survey_tab, "Survey")
+        self.tabs.add_page(self.survey_tab, "Survey")
         self.controller_tab = ControllerTab(
             demo=self.demo,
             store=MemoryStore() if self.demo else None,
             survey=self.survey_tab,
         )
-        self.tabs.addTab(self.controller_tab, "Controller")
+        self.tabs.add_page(self.controller_tab, "Controller")
         body.addWidget(self.tabs, 1)
-        outer.addLayout(body, 1)
+        right.addLayout(body, 1)
+        outer.addLayout(right, 1)
         self.setCentralWidget(central)
+
+        self.menu.selected.connect(self.tabs.setCurrentIndex)
+        self.tabs.currentChanged.connect(self._on_page)
+        self.tabs.currentChanged.connect(lambda _i: self.tabs.updateGeometry())
+        for index in range(len(PAGES)):
+            QShortcut(
+                QKeySequence(f"Ctrl+{index + 1}"),
+                self,
+                activated=lambda i=index: self.tabs.setCurrentIndex(i),
+            )
+        self._on_page(0)
+        self._set_compact(self.width() < COMPACT_BELOW)
 
         self.setStatusBar(StatusBar())
         self.status_label = QLabel("Starting...")
         self.status_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.status_label.setForegroundRole(QPalette.ColorRole.PlaceholderText)
+        self.status_label.setContentsMargins(3 * GRID, 0, 0, 0)
         self.statusBar().addWidget(self.status_label, 1)
-        self.statusBar().addPermanentWidget(
-            _label(("Demo data  |  " if self.demo else "") + f"v{__version__}", muted=True)
+        version = _label(
+            ("Demo data (synthetic)  |  " if self.demo else "") + f"v{__version__}", muted=True
         )
+        version.setContentsMargins(0, 0, 3 * GRID, 0)
+        self.statusBar().addPermanentWidget(version)
 
     def _build_header(self) -> QWidget:
-        header = QWidget()
+        header = Surface(border="line", rule_below=True)
         row = QHBoxLayout(header)
-        row.setContentsMargins(2 * GRID, 3 * GRID // 2, 2 * GRID, 3 * GRID // 2)
+        self.header_layout = row
+        row.setContentsMargins(3 * GRID, 2 * GRID, 3 * GRID, 2 * GRID)
         row.setSpacing(2 * GRID)
-        logo = QLabel()
-        logo.setTextFormat(Qt.TextFormat.PlainText)
-        logo.setPixmap(load_icon().pixmap(4 * GRID, 4 * GRID))
-        row.addWidget(logo)
-        titles = QVBoxLayout()
-        titles.setSpacing(0)
-        titles.addWidget(_label("Wi-Fi Analyzer", 1.5, bold=True))
-        sub = (
-            "Demo mode: synthetic data" if self.demo else "Read-only scanner and connection monitor"
-        )
-        titles.addWidget(_label(sub, 0.9, muted=True))
-        row.addLayout(titles)
-        row.addStretch(1)
+        self.page_title = TokenLabel("Networks", "text", 1.6, True)
+        self.page_title.setAccessibleName("Page title")
+        row.addWidget(self.page_title)
+        self.scan_status = TokenLabel("Waiting for the first scan", "mute")
+        self.scan_status.setAccessibleName("Scan status")
+        row.addWidget(self.scan_status, 1)
         self.scan_btn = QPushButton("Scan now")
+        self.scan_btn.setProperty("primary", True)
         self.scan_btn.setToolTip(f"Scans are limited to one every {MIN_SCAN_INTERVAL_S:.0f} s")
         self.scan_btn.clicked.connect(self.on_scan_now)
         row.addWidget(self.scan_btn)
         return header
 
+    def resizeEvent(self, event: Any) -> None:
+        super().resizeEvent(event)
+        self._set_compact(self.width() < COMPACT_BELOW)
+
+    def panel_room(self) -> int:
+        """The width the Networks table panel gets in the current window size."""
+        side = 2 * GRID if self.menu.compact else 3 * GRID
+        gap = 3 * GRID // 2
+        return self.width() - self.menu.width() - 2 * side - gap - self.detail.width()
+
+    def _set_compact(self, compact: bool) -> None:
+        """Narrow window: the menu becomes an icon rail and the side margins shrink."""
+        self.menu.set_compact(compact)
+        side = 2 * GRID if compact else 3 * GRID
+        self.body_layout.setContentsMargins(side, 2 * GRID, side, 2 * GRID)
+        self.header_layout.setContentsMargins(side, 2 * GRID, side, 2 * GRID)
+        self._layout_toolbar(self.panel_room() >= self.toolbar_need)
+
+    def _on_page(self, index: int) -> None:
+        self.page_title.setText(PAGES[index][1])
+        self.menu.set_current(index)
+        # The survey and controller pages need the room, and have their own readouts
+        self.card.setVisible(PAGES[index][0] in CARD_PAGES)
+
     def _tab(self) -> tuple[QWidget, QVBoxLayout]:
         tab = QWidget()
         col = QVBoxLayout(tab)
-        col.setContentsMargins(0, 2 * GRID, 0, GRID)
+        col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(GRID)
         return tab, col
 
     def _build_networks(self) -> QWidget:
-        tab, col = self._tab()
-        bar = QHBoxLayout()
-        self.count_label = _label("", muted=True)
-        bar.addWidget(self.count_label)
-        bar.addStretch(1)
-        bar.addWidget(_label("Click a heading to sort", 0.9, muted=True))
-        export_btn = QPushButton("Export CSV...")
-        export_btn.clicked.connect(self.on_export_scan)
-        bar.addWidget(export_btn)
-        col.addLayout(bar)
+        tab = QWidget()
+        row = QHBoxLayout(tab)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(3 * GRID // 2)
+        panel = Surface()
+        col = QVBoxLayout(panel)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(0)
+
+        self.toolbar = QWidget()
+        self.toolbar_grid = QGridLayout(self.toolbar)
+        self.toolbar_grid.setContentsMargins(14, 10, 14, 10)
+        self.toolbar_grid.setHorizontalSpacing(GRID)
+        self.toolbar_grid.setVerticalSpacing(GRID)
+        self.filter_edit = QLineEdit()
+        self.filter_edit.setPlaceholderText("Filter by name or BSSID")
+        self.filter_edit.setAccessibleName("Filter by name or BSSID")
+        self.filter_edit.setClearButtonEnabled(True)
+        self.filter_edit.setMinimumWidth(28 * GRID)
+        self.filter_edit.textChanged.connect(lambda _t: self.apply_filter())
+        self.chips = QWidget()
+        chips = QHBoxLayout(self.chips)
+        chips.setContentsMargins(0, 0, 0, 0)
+        chips.setSpacing(GRID - 2)
+        self.net_band_group = QButtonGroup(self)
+        self.net_band_buttons: dict[str, QPushButton] = {}
+        for band in (ALL_BANDS, *parse.BANDS):
+            tip = "Show all bands" if band == ALL_BANDS else f"Show only {band} networks"
+            btn = make_chip(band, tip, lambda b=band: self.set_network_band(b))
+            self.net_band_group.addButton(btn)
+            self.net_band_buttons[band] = btn
+            chips.addWidget(btn)
+        chips.addStretch(1)
+        self.net_band_buttons[ALL_BANDS].setChecked(True)
+        self.net_band = ALL_BANDS
+        self.export_btn = QPushButton("Export CSV...")
+        self.export_btn.clicked.connect(self.on_export_scan)
+        self.toolbar_wide: bool | None = None
+        self._layout_toolbar(True)
+        self.toolbar_need = self.toolbar.minimumSizeHint().width()  # one row needs this much
+        col.addWidget(self.toolbar)
+        col.addWidget(Rule())
 
         self.model = NetworkModel(self)
-        self.table = QTableView()
+        self.table = NetworksTable()
         self.table.setModel(self.model)
-        self.table.setItemDelegateForColumn(RSSI_COL, SignalDelegate(self.table))
-        self.table.setAlternatingRowColors(True)
-        self.table.setShowGrid(False)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(4 * GRID)
         hdr = self.table.horizontalHeader()
-        hdr.setMinimumSectionSize(8 * GRID)
-        hdr.setStretchLastSection(True)
         hdr.setSortIndicatorShown(True)
-        for i, c in enumerate(COLUMNS):
-            self.table.setColumnWidth(i, c.width)
         self.table.setSortingEnabled(True)
         self.table.sortByColumn(RSSI_COL, Qt.SortOrder.DescendingOrder)
+        self.table.selectionModel().selectionChanged.connect(self._on_selection)
         self.table_stack = Placeholder(self.table)
         self.table_empty = self.table_stack.message
         self.table_stack.show_message("Scanning for networks...")
         col.addWidget(self.table_stack, 1)
+
+        col.addWidget(Rule())
+        foot = QHBoxLayout()
+        foot.setContentsMargins(14, 6, 14, 6)
+        self.count_label = TokenLabel("", "mute", 0.9)
+        foot.addWidget(self.count_label, 1)
+        foot.addWidget(TokenLabel("Click a heading to sort", "mute", 0.9))
+        col.addLayout(foot)
+
+        row.addWidget(panel, 1)
+        self.detail = DetailPanel()
+        row.addWidget(self.detail)
         return tab
+
+    def _layout_toolbar(self, wide: bool) -> None:
+        """One row when the panel is wide enough, else the band buttons drop to a second row."""
+        if wide == self.toolbar_wide:
+            return
+        self.toolbar_wide = wide
+        grid = self.toolbar_grid
+        for w in (self.filter_edit, self.chips, self.export_btn):
+            grid.removeWidget(w)
+        for c in range(4):
+            grid.setColumnStretch(c, 0)
+        if wide:
+            grid.addWidget(self.filter_edit, 0, 0)
+            grid.addWidget(self.chips, 0, 1)
+            grid.addWidget(self.export_btn, 0, 3)
+            grid.setColumnStretch(2, 1)
+        else:
+            grid.addWidget(self.filter_edit, 0, 0, 1, 2)
+            grid.addWidget(self.export_btn, 0, 2)
+            grid.addWidget(self.chips, 1, 0, 1, 3)
+            grid.setColumnStretch(1, 1)
 
     def _build_channels(self) -> QWidget:
         tab, col = self._tab()
@@ -660,6 +817,7 @@ class MainWindow(QMainWindow):
         for band in parse.BANDS:
             btn = QPushButton(band)
             btn.setCheckable(True)
+            btn.setProperty("chip", True)
             btn.setMinimumWidth(10 * GRID)
             self.band_group.addButton(btn)
             self.band_buttons[band] = btn
@@ -720,6 +878,11 @@ class MainWindow(QMainWindow):
         """The connection for the Survey tab, read on its worker thread."""
         at = getattr(self.source, "connection_at", None)  # the demo source knows where you stand
         return at(x_m, y_m) if at is not None else self.source.connection()
+
+    def set_network_band(self, band: str) -> None:
+        self.net_band_buttons[band].setChecked(True)
+        self.net_band = band
+        self.apply_filter()
 
     def set_band(self, band: str) -> None:
         self.band_buttons[band].setChecked(True)
@@ -798,6 +961,7 @@ class MainWindow(QMainWindow):
             if res.truncated:
                 extra += " Some entries were unreadable and skipped."
             self.set_status(f"{len(res.records)} networks at {_clock(time.time())}.{extra}")
+            self.scan_status.setText(f"{len(res.records)} found, last scan {_clock(time.time())}")
             self.refresh_table()
             self.channel_graph.set_records(self.records)
             self.controller_tab.set_scan(self.records)
@@ -818,7 +982,10 @@ class MainWindow(QMainWindow):
                 return
             self.errors[which] = (err_kind, message)
             if which == "scan":
+                self.scan_status.setText("Last scan failed")
                 self.refresh_table()
+            elif self.latest is None:  # nothing was ever read: say so instead of "waiting"
+                self.card.show_unavailable()
         self.show_errors()
 
     def _band_of(self, sample: ConnectionSample) -> str | None:
@@ -861,34 +1028,80 @@ class MainWindow(QMainWindow):
             )
             return
         self.set_status("Scanning...")
+        self.scan_status.setText("Scanning...")
         self._scan_now.set()
 
     def refresh_table(self) -> None:
-        selected = self._selected_bssid()
         scroll = self.table.verticalScrollBar().value()
-        self.model.set_records(self.records)
-        self.table.verticalScrollBar().setValue(scroll)
-        if selected is not None:
+        self._restoring = True
+        try:
+            self.model.set_records(self.records)
+            self.table.verticalScrollBar().setValue(scroll)
+            self._restore_selection()
+        finally:
+            self._restoring = False
+        if self._selected is None and not self._auto_selected and self.model.rows:
+            self._auto_selected = True  # show the strongest network's details at the start
+            self.table.selectRow(0)
+        self._update_counts()
+
+    def apply_filter(self) -> None:
+        """Show the networks that match the filter box and the band button."""
+        self._restoring = True
+        try:
+            self.model.set_filter(self.filter_edit.text(), self.net_band)
+            self._restore_selection()
+        finally:
+            self._restoring = False
+        self._update_counts()
+
+    def _restore_selection(self) -> None:
+        """After the rows changed (new scan, new filter): select the same radio again, by its
+        address. If the filter hides it, the panel still shows it."""
+        self.table.clearSelection()
+        if self._selected is not None:
             for row, rec in enumerate(self.model.rows):
-                if rec.bssid == selected:
+                if rec.bssid == self._selected:
                     self.table.selectRow(row)
                     break
-        n = len(self.records)
-        self.count_label.setText(f"{n} network{'' if n == 1 else 's'}")
-        if n:
+        self._update_detail()
+
+    def _on_selection(self, *_args: object) -> None:
+        if self._restoring:
+            return
+        rows = self.table.selectionModel().selectedRows()
+        self._selected = self.model.rows[rows[0].row()].bssid if rows else None
+        self._update_detail()
+
+    def _update_detail(self) -> None:
+        rec = next((r for r in self.records if r.bssid == self._selected), None)
+        if rec is None and self._selected is not None:
+            self.detail.show_missing()
+        else:
+            self.detail.show_record(rec)
+
+    def _update_counts(self) -> None:
+        total, shown = len(self.model.all_rows), len(self.model.rows)
+        word = "network" if total == 1 else "networks"
+        self.count_label.setText(
+            f"{shown} of {total} {word}" if self.model.filtered else f"{total} {word}"
+        )
+        if self.model.filtered:
+            self.export_btn.setToolTip(
+                f"Saves all {total} {word} from the last scan, not only the {shown} shown."
+            )
+        else:
+            self.export_btn.setToolTip(f"Saves all {total} {word} from the last scan.")
+        if shown:
             self.table_stack.show_content()
+        elif total:
+            self.table_stack.show_message("No networks match the filter.")
         elif "scan" in self.errors:
             self.table_stack.show_message("No scan results. See the message above.")
         elif self._scanned_once:
             self.table_stack.show_message("No networks found.")
         else:
             self.table_stack.show_message("Scanning for networks...")
-
-    def _selected_bssid(self) -> str | None:
-        idx = self.table.currentIndex()
-        if idx.isValid() and 0 <= idx.row() < len(self.model.rows):
-            return self.model.rows[idx.row()].bssid
-        return None
 
     def _save_path(self, name: str) -> str:
         path, _filter = QFileDialog.getSaveFileName(self, "Export CSV", name, "CSV file (*.csv)")
@@ -914,7 +1127,7 @@ class MainWindow(QMainWindow):
             self.set_status(f"Saved {path}")
 
     def on_export_scan(self) -> None:
-        recs = list(self.model.rows)
+        recs = list(self.model.all_rows)  # every network, whatever the filter shows
         self._export("wifi-scan.csv", lambda p: export.scan_to_csv(p, recs))
 
     def on_export_history(self) -> None:
@@ -959,12 +1172,28 @@ def get_app() -> QApplication:
     return app
 
 
-def apply_scheme(app: QApplication, scheme: str) -> None:
-    """Force light or dark (for screenshots), or go back to following the system.
+_SCHEME = {"mode": "system"}  # what apply_scheme last asked for
 
-    The offscreen platform ignores the request, so when the palette did not change the
-    palette is set by hand.
-    """
+
+def ensure_theme(app: QApplication) -> None:
+    """Install the program's look once, following the Windows light or dark setting, and keep
+    following it while the program runs."""
+    if theme.installed(app):
+        return
+    theme.install(app, theme.system_is_dark(app))
+    hints = app.styleHints()
+    if hasattr(hints, "colorSchemeChanged"):
+        hints.colorSchemeChanged.connect(lambda _scheme: _follow_system(app))
+
+
+def _follow_system(app: QApplication) -> None:
+    if _SCHEME["mode"] == "system":
+        theme.install(app, theme.system_is_dark(app))
+
+
+def apply_scheme(app: QApplication, scheme: str) -> None:
+    """Force light or dark (for screenshots), or go back to following the system."""
+    _SCHEME["mode"] = scheme
     want = {
         "light": Qt.ColorScheme.Light,
         "dark": Qt.ColorScheme.Dark,
@@ -974,15 +1203,13 @@ def apply_scheme(app: QApplication, scheme: str) -> None:
     if hasattr(hints, "setColorScheme"):
         hints.setColorScheme(want)
     app.processEvents()
-    if scheme == "system":
-        app.setPalette(app.style().standardPalette())
-    elif theme.is_dark(app.palette()) != (scheme == "dark"):
-        app.setPalette(theme.dark_palette() if scheme == "dark" else theme.light_palette())
+    theme.install(app, theme.system_is_dark(app) if scheme == "system" else scheme == "dark")
     app.processEvents()
 
 
 def run(source: Any, demo: bool = False) -> int:
     app = get_app()
+    ensure_theme(app)
     win = MainWindow(source, demo=demo)
     sys.excepthook = win._on_callback_exception
     win.show()
@@ -1145,8 +1372,12 @@ def render_screenshots(outdir: Path | str) -> int:
         win._handle(("conn", src.connection()))
     win.signal_graph.now = now
     win.set_status("11 networks at 12:00:00. Demo data (synthetic)")
-    win.resize(1120, 760)
+    win.scan_status.setText("11 found, last scan 12:00:00")
+    win.resize(1200, 760)
     win.show()
+    focused = win.focusWidget()
+    if focused is not None:
+        focused.clearFocus()  # no focus ring in the pictures
     try:
         for scheme in ("light", "dark"):
             apply_scheme(app, scheme)
@@ -1174,7 +1405,7 @@ def render_screenshots(outdir: Path | str) -> int:
             path = out / f"survey-active-results-{scheme}.png"
             if not _grab_active_results(win, app, path):
                 return 1
-        info = f"style: {app.style().name()}\nplatform: {app.platformName()}\n"
+        info = f"style: {theme.style_name(app)}\nplatform: {app.platformName()}\n"
         (out / "info.txt").write_text(info, encoding="utf-8")
         print(info, end="")
     finally:

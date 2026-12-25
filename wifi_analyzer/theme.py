@@ -1,6 +1,9 @@
-"""Colors that follow the system palette. Qt only; no QApplication is needed to import it.
+"""The look of the program: named colour tokens, the palettes and the stylesheet built from
+them. Qt only; no QApplication is needed to import it.
 
-Graphs read their colors from a palette through colors(), so they repaint correctly when
+Every colour the window uses is a field of Tokens (LIGHT or DARK). The palettes, the
+stylesheet and the custom-painted widgets all read those fields, so a colour is changed in one
+place. Graphs read their colors from a palette through colors(), so they repaint correctly when
 Windows switches between light and dark. The series colors are the validated categorical
 palette from the dataviz reference (light and dark steps of the same eight hues).
 """
@@ -10,9 +13,17 @@ from __future__ import annotations
 import html
 from dataclasses import dataclass
 
-from PySide6.QtCore import QEvent, Qt
-from PySide6.QtGui import QColor, QPalette
-from PySide6.QtWidgets import QLabel
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QPainter, QPalette, QPen
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QLabel,
+    QProxyStyle,
+    QStyle,
+    QStyleOption,
+    QWidget,
+)
 
 _SERIES_LIGHT = (
     "#257de0",
@@ -174,65 +185,337 @@ def signal_level(rssi_dbm: int | None) -> int:
     return 0
 
 
-def light_palette() -> QPalette:
-    return _palette(
-        window="#f3f3f3",
-        base="#ffffff",
-        alt="#f7f7f7",
-        text="#191919",
-        button="#fbfbfb",
-        placeholder="#6b6b6b",
-        link="#0f6cbd",
-        highlight="#0f6cbd",
-    )
+# ----------------------------------------------------------------------------- tokens
+@dataclass(frozen=True)
+class Tokens:
+    """One theme: every colour the window uses, by name (hex strings)."""
+
+    name: str
+    bg: str  # window background
+    card: str  # panels, cards, inputs
+    line: str  # hairlines and borders
+    text: str
+    mute: str  # secondary text
+    soft: str  # quiet fill: table header, detail box, disabled controls
+    accent: str  # primary buttons, focus, selected menu item of a page
+    accent_hover: str
+    onaccent: str  # text on accent
+    sel: str  # selected row
+    good: str
+    fair: str
+    weak: str
+    track: str  # the empty part of a signal bar
+    warn: str  # the stripe of the warning banner
+    warn_bg: str
+    nav_bg: str  # the side menu (dark in both themes)
+    nav_text: str
+    nav_mute: str
+    nav_hover: str
+    nav_active: str
+    nav_active_text: str
+
+    def color(self, token: str) -> QColor:
+        return QColor(getattr(self, token))
 
 
-def dark_palette() -> QPalette:
-    return _palette(
-        window="#202020",
-        base="#191919",
-        alt="#232323",
-        text="#efefef",
-        button="#2d2d2d",
-        placeholder="#a0a0a0",
-        link="#60a8f0",
-        highlight="#2f7fd1",
-    )
+LIGHT = Tokens(
+    name="light",
+    bg="#F4F6F9",
+    card="#FFFFFF",
+    line="#DFE5EC",
+    text="#131A24",
+    mute="#525E6D",
+    soft="#EEF2F7",
+    accent="#1D5BC7",
+    accent_hover="#174CA6",
+    onaccent="#FFFFFF",
+    sel="#E8F0FE",
+    good="#137A43",
+    fair="#8A5A00",
+    weak="#B42318",
+    track="#E4E9F0",
+    warn="#C98A00",
+    warn_bg="#FFF4D6",
+    nav_bg="#101828",
+    nav_text="#C9D2E0",
+    nav_mute="#9AA8BD",
+    nav_hover="#1B2638",
+    nav_active="#1D5BC7",
+    nav_active_text="#FFFFFF",
+)
+DARK = Tokens(
+    name="dark",
+    bg="#0D121A",
+    card="#151C27",
+    line="#283244",
+    text="#E8EDF5",
+    mute="#9DAABC",
+    soft="#1C2533",
+    accent="#6EA2FF",
+    accent_hover="#8AB4FF",
+    onaccent="#0B1220",
+    sel="#1B2A47",
+    good="#4CC38A",
+    fair="#E5B454",
+    weak="#FF8A80",
+    track="#283244",
+    warn="#E5B454",
+    warn_bg="#33290F",
+    nav_bg="#101828",
+    nav_text="#C9D2E0",
+    nav_mute="#9AA8BD",
+    nav_hover="#1B2638",
+    nav_active="#1D5BC7",
+    nav_active_text="#FFFFFF",
+)
+
+# Every (text colour, background) pair of tokens that text is drawn in. The tests hold each
+# one to MIN_TEXT_CONTRAST in both themes, so adding a pair here is how new text is vetted.
+TEXT_PAIRS: tuple[tuple[str, str], ...] = (
+    ("text", "bg"),
+    ("text", "card"),
+    ("text", "soft"),
+    ("text", "sel"),
+    ("mute", "bg"),
+    ("mute", "card"),
+    ("mute", "soft"),
+    ("mute", "sel"),
+    ("good", "card"),
+    ("good", "soft"),
+    ("fair", "card"),
+    ("fair", "soft"),
+    ("weak", "card"),
+    ("weak", "soft"),
+    ("accent", "bg"),
+    ("accent", "card"),
+    ("onaccent", "accent"),
+    ("onaccent", "accent_hover"),
+    ("text", "warn_bg"),
+    ("nav_text", "nav_bg"),
+    ("nav_text", "nav_hover"),
+    ("nav_mute", "nav_bg"),
+    ("nav_active_text", "nav_bg"),
+    ("nav_active_text", "nav_active"),
+)
 
 
-def _palette(
-    *,
-    window: str,
-    base: str,
-    alt: str,
-    text: str,
-    button: str,
-    placeholder: str,
-    link: str,
-    highlight: str,
-) -> QPalette:
+def tokens_for(palette: QPalette) -> Tokens:
+    """The tokens that go with a palette: dark ones when the palette is dark."""
+    return DARK if is_dark(palette) else LIGHT
+
+
+def token_contrast(t: Tokens, fg: str, bg: str) -> float:
+    return contrast_ratio(t.color(fg), t.color(bg))
+
+
+def signal_tone(rssi_dbm: int | None) -> str:
+    """ "good", "fair" or "weak" by the same thresholds as signal_color, "none" if unknown."""
+    if rssi_dbm is None:
+        return "none"
+    if rssi_dbm >= -67:
+        return "good"
+    if rssi_dbm >= -75:
+        return "fair"
+    return "weak"
+
+
+TONE_WORDS = {"good": "Good", "fair": "Fair", "weak": "Weak", "none": "No signal"}
+
+
+def palette_for(t: Tokens) -> QPalette:
     p = QPalette()
     role = QPalette.ColorRole
+    window, text = QColor(t.bg), QColor(t.text)
     for r, c in (
-        (role.Window, window),
-        (role.Base, base),
-        (role.AlternateBase, alt),
-        (role.WindowText, text),
-        (role.Text, text),
-        (role.ButtonText, text),
-        (role.Button, button),
-        (role.PlaceholderText, placeholder),
-        (role.ToolTipBase, base),
-        (role.ToolTipText, text),
-        (role.Link, link),
-        (role.Highlight, highlight),
-        (role.HighlightedText, "#ffffff"),
-        (role.Mid, mix(QColor(text), QColor(window), 0.25).name()),
+        (role.Window, t.bg),
+        (role.Base, t.card),
+        (role.AlternateBase, t.soft),
+        (role.WindowText, t.text),
+        (role.Text, t.text),
+        (role.ButtonText, t.text),
+        (role.Button, t.card),
+        (role.PlaceholderText, t.mute),
+        (role.ToolTipBase, t.card),
+        (role.ToolTipText, t.text),
+        (role.Link, t.accent),
+        (role.Highlight, t.accent),
+        (role.HighlightedText, t.onaccent),
+        (role.Mid, mix(text, window, 0.25).name()),
     ):
         p.setColor(r, QColor(c))
     # Disabled controls: without these the style reuses the enabled text colours, so a
     # disabled button looks enabled in the dark palette.
-    faded = mix(QColor(text), QColor(window), 0.4)
+    faded = mix(text, window, 0.4)
     for r in (role.WindowText, role.Text, role.ButtonText):
         p.setColor(QPalette.ColorGroup.Disabled, r, faded)
     return p
+
+
+def light_palette() -> QPalette:
+    return palette_for(LIGHT)
+
+
+def dark_palette() -> QPalette:
+    return palette_for(DARK)
+
+
+# ------------------------------------------------------------------------- stylesheet
+def stylesheet(t: Tokens) -> str:
+    """The application stylesheet: buttons, inputs, tables, tabs, tooltips from the tokens.
+
+    Check boxes, radio buttons and focus rings are drawn by ThemeStyle (no image files).
+    """
+    return f"""
+QToolTip {{ background: {t.card}; color: {t.text}; border: 1px solid {t.line};
+    padding: 4px 6px; }}
+QPushButton {{ background: {t.card}; color: {t.text}; border: 1px solid {t.line};
+    border-radius: 7px; padding: 0 12px; min-height: 28px; }}
+QPushButton:hover {{ background: {t.soft}; }}
+QPushButton:pressed {{ background: {t.sel}; }}
+QPushButton:disabled {{ background: {t.soft}; color: {t.mute}; }}
+QPushButton:focus {{ border: 2px solid {t.accent}; padding: 0 11px; }}
+QPushButton:checked {{ background: {t.accent}; color: {t.onaccent}; border-color: {t.accent}; }}
+QPushButton:checked:hover {{ background: {t.accent_hover}; }}
+QPushButton:checked:focus {{ border: 2px solid {t.text}; }}
+QPushButton[primary="true"] {{ background: {t.accent}; color: {t.onaccent};
+    border: 1px solid {t.accent}; font-weight: 600; padding: 0 18px; min-height: 32px; }}
+QPushButton[primary="true"]:hover {{ background: {t.accent_hover}; }}
+QPushButton[primary="true"]:disabled {{ background: {t.soft}; color: {t.mute};
+    border-color: {t.line}; }}
+QPushButton[primary="true"]:focus {{ border: 2px solid {t.text}; padding: 0 17px; }}
+QPushButton[chip="true"] {{ border-radius: 14px; font-weight: 600; padding: 0 14px; }}
+QPushButton[chip="true"]:focus {{ padding: 0 13px; }}
+QLineEdit[frame="true"], QPlainTextEdit, QTextEdit, QListWidget {{ background: {t.card};
+    color: {t.text}; border: 1px solid {t.line}; border-radius: 7px; padding: 0 8px;
+    selection-background-color: {t.accent}; selection-color: {t.onaccent}; }}
+QLineEdit[frame="true"] {{ min-height: 28px; padding: 0 10px; }}
+QLineEdit[frame="true"]:focus, QPlainTextEdit:focus, QTextEdit:focus, QListWidget:focus
+    {{ border: 1px solid {t.accent}; }}
+QLineEdit[frame="true"]:disabled {{ background: {t.soft}; color: {t.mute}; }}
+QTableView, QTableWidget {{ background: {t.card}; alternate-background-color: {t.soft};
+    color: {t.text}; border: 1px solid {t.line}; gridline-color: {t.line};
+    selection-background-color: {t.sel}; selection-color: {t.text}; }}
+QTabWidget::pane {{ border: 1px solid {t.line}; border-radius: 6px; top: -1px; }}
+QTabBar::tab {{ background: transparent; color: {t.mute}; padding: 7px 14px;
+    border: 0; border-bottom: 2px solid transparent; margin-right: 4px; }}
+QTabBar::tab:hover {{ color: {t.text}; }}
+QTabBar::tab:selected {{ color: {t.text}; font-weight: 600; border-bottom: 2px solid {t.accent}; }}
+QTabBar:focus::tab:selected {{ background: {t.sel}; }}
+QTableView#networkTable {{ border: 0; }}
+QCheckBox, QRadioButton {{ spacing: 8px; }}
+"""
+
+
+class ThemeStyle(QProxyStyle):
+    """Fusion with the program's check boxes, radio buttons and focus ring drawn from tokens.
+
+    Drawn in code so no image files are needed. The colours come from the option's palette,
+    so a widget given a palette of its own (as the tests do) is drawn with that theme.
+    """
+
+    BASE = "fusion"
+
+    def __init__(self) -> None:
+        super().__init__(self.BASE)
+
+    def drawPrimitive(
+        self,
+        element: QStyle.PrimitiveElement,
+        option: QStyleOption,
+        painter: QPainter,
+        widget: QWidget | None = None,
+    ) -> None:
+        pe = QStyle.PrimitiveElement
+        if element in (pe.PE_IndicatorCheckBox, pe.PE_IndicatorRadioButton):
+            self._indicator(element == pe.PE_IndicatorRadioButton, option, painter)
+        elif element == pe.PE_FrameFocusRect and not isinstance(widget, QAbstractItemView):
+            t = tokens_for(option.palette)
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(QPen(QColor(t.accent), 2))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(QRectF(option.rect).adjusted(1, 1, -1, -1), 4, 4)
+            painter.restore()
+        else:
+            super().drawPrimitive(element, option, painter, widget)
+
+    @staticmethod
+    def _indicator(radio: bool, option: QStyleOption, painter: QPainter) -> None:
+        t = tokens_for(option.palette)
+        sf = QStyle.StateFlag
+        on = bool(option.state & sf.State_On)
+        partial = bool(option.state & sf.State_NoChange)
+        enabled = bool(option.state & sf.State_Enabled)
+        hot = bool(option.state & sf.State_MouseOver)
+        lit = (on or partial) and enabled
+        box = QRectF(option.rect).adjusted(1.5, 1.5, -1.5, -1.5)
+        side = min(box.width(), box.height())
+        box = QRectF(box.center().x() - side / 2, box.center().y() - side / 2, side, side)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        edge = t.accent if lit or hot else t.mute
+        fill = t.accent if lit else (t.card if enabled else t.soft)
+        painter.setPen(QPen(QColor(edge if enabled else t.line), 1.5))
+        painter.setBrush(QColor(fill))
+        if radio:
+            painter.drawEllipse(box)
+        else:
+            painter.drawRoundedRect(box, 4, 4)
+        mark = QColor(t.onaccent if lit else t.text)
+        painter.setPen(QPen(mark, 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        c, w = box.center(), box.width()
+        if radio and on:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(mark)
+            painter.drawEllipse(c, w * 0.18, w * 0.18)
+        elif not radio and partial:
+            painter.drawLine(c.x() - w * 0.22, c.y(), c.x() + w * 0.22, c.y())
+        elif not radio and on:
+            painter.setPen(
+                QPen(
+                    mark,
+                    2,
+                    Qt.PenStyle.SolidLine,
+                    Qt.PenCapStyle.RoundCap,
+                    Qt.PenJoinStyle.RoundJoin,
+                )
+            )
+            painter.drawPolyline(
+                [
+                    c + QPointF(-w * 0.22, 0.02 * w),
+                    c + QPointF(-w * 0.05, 0.2 * w),
+                    c + QPointF(w * 0.24, -0.18 * w),
+                ]
+            )
+        painter.restore()
+
+
+# ------------------------------------------------------------------------- installing
+INSTALLED_PROPERTY = "wifi_analyzer_theme"
+
+
+def install(app: QApplication, dark: bool) -> None:
+    """Make light or dark the look of the whole program (palette and stylesheet)."""
+    t = DARK if dark else LIGHT
+    if not installed(app):  # the style is set once; with a stylesheet app.style() is a wrapper
+        app.setStyle(ThemeStyle())
+    app.setPalette(palette_for(t))
+    app.setStyleSheet(stylesheet(t))
+    app.setProperty(INSTALLED_PROPERTY, t.name)
+
+
+def installed(app: QApplication) -> bool:
+    return app.property(INSTALLED_PROPERTY) is not None
+
+
+def system_is_dark(app: QApplication) -> bool:
+    """Whether Windows (or the platform) is in dark mode right now."""
+    scheme = app.styleHints().colorScheme()
+    if scheme != Qt.ColorScheme.Unknown:
+        return scheme == Qt.ColorScheme.Dark
+    return is_dark(app.style().standardPalette())
+
+
+def style_name(app: QApplication) -> str:
+    """The Qt style in use ("fusion" under the program's own ThemeStyle)."""
+    return ThemeStyle.BASE if installed(app) else app.style().name()
