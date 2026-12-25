@@ -34,7 +34,7 @@ from PySide6.QtGui import (
     QPen,
 )
 
-from . import __version__, parse
+from . import __version__, parse, survey_active
 from . import analysis as an
 from . import heatmap as hm
 from . import predict as pr
@@ -104,6 +104,12 @@ LIMITS = (
     "disagree on widely, and the error shown against the walk describes that walk only. A "
     "virtual AP is matched to a measured radio as this program groups radios (the assumption "
     "above), so two radios it cannot tell apart are one.",
+    "Active measurements (the connection, the latency and the weaker-AP check) describe what "
+    "this laptop experienced at each point, are kept apart from the requirement results and "
+    "change no verdict. The weaker-AP threshold is this project's choice. Only the start and "
+    "the end of each point are checked, so a drop and a return in between is not seen. The "
+    "latency test is a few TCP connects; it measures the time to connect, not throughput, and "
+    "the server it used is deliberately not recorded anywhere.",
     "This program has not been compared with a calibrated survey tool, and its survey has "
     "not yet been run on real hardware at a real site. Treat the results as indicative.",
 )
@@ -1002,6 +1008,34 @@ def _section_inventory(d: _Doc, a: an.Analysis, mask: Masker) -> None:
     )
 
 
+def _section_active(d: _Doc, a: an.Analysis, mask: Masker) -> None:
+    """The active measurements: separate from the requirement results. Network names and
+    addresses go through the masker, so masking covers them. Nothing here can name the
+    latency test's server: the survey never holds it."""
+    if a.active is None or not a.active.has_data:
+        return
+    names = a.snapshot.ap_names
+
+    def where(bssid: str) -> str:
+        name = names.get(bssid)
+        shown = mask.bssid(bssid)
+        return f"{mask.name(name)} ({shown})" if name else shown
+
+    d.ensure(120)  # the heading stays with its first lines
+    d.heading("Active measurements (separate from the requirement results)")
+    notes = (survey_active.SEPARATE_NOTE, survey_active.LIMITS_NOTE)
+    for line in survey_active.describe(a.active, mask.ssid, where):
+        if not line:
+            d.gap(4)
+        elif line in notes:
+            d.para(line, 8.5, color=MUTED)
+        elif line.startswith(" "):
+            d.para(line.strip(), 9, indent=12)
+        else:  # a sub-heading: Connection, Latency, Stayed on a weaker AP
+            d.ensure(40)
+            d.para(line, 10, True)
+
+
 def _section_limits(d: _Doc) -> None:
     d.ensure(160)  # the heading and the first items stay together
     d.heading("Limits of this report")
@@ -1031,7 +1065,9 @@ def _render(
     if plan_image is not None and plan_image.isNull():
         plan_image = None
     ssids = [x for e in a.inventory for x in e.ssids]
-    mask = Masker(o.mask, ssids, [e.name for e in a.inventory])
+    if a.active is not None:  # a connected network may not be in the inventory: mask it too
+        ssids += list(a.active.ssids)
+    mask = Masker(o.mask, ssids, [*(e.name for e in a.inventory), *s.ap_names.values()])
     p = QPainter()
     if not p.begin(writer):
         raise ReportError("Could not start writing the PDF.")
@@ -1044,6 +1080,7 @@ def _render(
             ("prediction", lambda: _prediction_section(d, a, prediction, plan_image, mask)),
             ("settings", lambda: _section_settings(d, a)),
             ("findings", lambda: _section_findings(d, a)),
+            ("active", lambda: _section_active(d, a, mask)),
             ("maps", lambda: _section_maps(d, a, plan_image)),
             ("positions", lambda: _positions_section(d, a, plan_image, mask)),
             ("inventory", lambda: _section_inventory(d, a, mask)),

@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QProgressBar,
     QPushButton,
@@ -38,10 +39,20 @@ from PySide6.QtWidgets import (
 )
 
 from . import analysis as an
-from . import apnames, export, survey_aps, survey_file, survey_measure, theme
+from . import (
+    apnames,
+    export,
+    survey_active,
+    survey_aps,
+    survey_file,
+    survey_latency,
+    survey_measure,
+    theme,
+)
 from . import heatmap as hm
 from . import survey_compare as sc
 from . import survey_model as sm
+from .monitor import ConnectionSample
 from .parse import ScanResult
 from .survey_compare_runner import CompareRunner
 from .survey_plan_ui import PlanPanel
@@ -67,7 +78,13 @@ AP_ASSUMPTION = (
     "overlap are not counted."
 )
 
+ACTIVE_ASSUMPTION = (
+    "Active layer: from the connection while measuring. Points without it are blank, not zero."
+)
+
 ScanFn = Callable[[float, float, float], ScanResult]  # (request_epoch, x_m, y_m)
+ConnFn = Callable[[float, float], ConnectionSample]  # (x_m, y_m): the connection right now
+Connector = Callable[[tuple[str, int], float], object]  # like socket.create_connection
 
 
 class PlanError(Exception):
@@ -272,9 +289,13 @@ class SurveyTab(QWidget):
         clock: Callable[[], float] = time.time,
         survey: sm.Survey | None = None,
         demo_other: Callable[[], sm.Survey] | None = None,
+        conn_fn: ConnFn | None = None,
+        latency_connector: Connector | None = None,
     ) -> None:
         super().__init__()
         self.scan_fn = scan_fn
+        self.conn_fn = conn_fn  # None: no connection data is recorded (nothing to ask)
+        self.latency_connector = latency_connector
         self.prompts = prompts or Prompts()
         self._clock = clock
         self.survey = survey or sm.blank_survey()
@@ -393,6 +414,9 @@ class SurveyTab(QWidget):
         self.ap_hint = _label(AP_ASSUMPTION, muted=True)
         self.ap_hint.setWordWrap(True)
         col.addWidget(self.ap_hint)
+        self.active_hint = _label(ACTIVE_ASSUMPTION, muted=True)
+        self.active_hint.setWordWrap(True)
+        col.addWidget(self.active_hint)
 
         self.view = SurveyView(self.survey)
         self.view.plan_clicked.connect(self.on_plan_click)
@@ -504,6 +528,8 @@ class SurveyTab(QWidget):
                 wrap=True,
             )
         )
+        pl.addSpacing(GRID)
+        self._build_active_controls(pl)
         pl.addStretch(1)
         scroll = QScrollArea()
         scroll.setWidget(panel)
@@ -513,6 +539,69 @@ class SurveyTab(QWidget):
         scroll.setFixedWidth(SIDE_WIDTH)
         scroll.setAccessibleName("Comparison and access point tools")
         return scroll
+
+    def _build_active_controls(self, pl: QVBoxLayout) -> None:
+        """Active tests: the weaker-AP threshold and the optional latency test."""
+        pl.addWidget(_label("Active tests"))
+        pl.addWidget(
+            _label(
+                "Every point also records the connection (network, AP, signal, rates).",
+                muted=True,
+                wrap=True,
+            )
+        )
+        pl.addWidget(_label("Weaker-AP gap"))
+        self.gap_spin = QDoubleSpinBox()
+        self.gap_spin.setDecimals(1)
+        self.gap_spin.setRange(sm.MIN_STICKY_GAP_DB, sm.MAX_STICKY_GAP_DB)
+        self.gap_spin.setSuffix(" dB")
+        self.gap_spin.setToolTip(
+            "A point is flagged when the strongest radio of the connected network in the same "
+            "scan is at least this much stronger than the connected one. The default (10 dB) "
+            "is this project's choice, not a standard."
+        )
+        self.gap_spin.valueChanged.connect(self._on_gap_changed)
+        pl.addWidget(self.gap_spin)
+        self.latency_box = QCheckBox("Latency test")
+        self.latency_box.setToolTip(
+            "Off by default. Opens short TCP connections to the server below at every point."
+        )
+        self.latency_box.toggled.connect(self._on_latency_toggled)
+        pl.addWidget(self.latency_box)
+        self.latency_host = QLineEdit()
+        self.latency_host.setPlaceholderText("host name or address")
+        self.latency_host.setAccessibleName("Latency test host")
+        self.latency_host.setMaxLength(survey_latency.MAX_HOST_CHARS)
+        pl.addWidget(self.latency_host)
+        self.latency_port = QSpinBox()
+        self.latency_port.setRange(1, 65535)
+        self.latency_port.setValue(443)
+        self.latency_port.setPrefix("port ")
+        self.latency_port.setAccessibleName("Latency test port")
+        pl.addWidget(self.latency_port)
+        self.latency_note = _label(survey_latency.NOTICE, muted=True, wrap=True)
+        pl.addWidget(self.latency_note)
+        self._on_latency_toggled(False)
+
+    def _on_gap_changed(self, value: float) -> None:
+        try:
+            self.survey.set_sticky_gap(round(value, 1))
+        except ValueError:
+            return
+        self.results.survey_changed()
+        self._apply_spec()
+
+    def _on_latency_toggled(self, on: bool) -> None:
+        for w in (self.latency_host, self.latency_port, self.latency_note):
+            w.setEnabled(on)
+
+    def latency_target(self) -> survey_latency.Target | None:
+        """The target typed in, or None if the latency test is off. Raises TargetError if it
+        is on and the host or port cannot be used. It is read here, at the start of each
+        measurement, and only ever held in memory."""
+        if not self.latency_box.isChecked():
+            return None
+        return survey_latency.parse_target(self.latency_host.text(), self.latency_port.value())
 
     def _button(
         self, row: QHBoxLayout | QVBoxLayout, text: str, slot: Callable[[], object]
@@ -527,11 +616,12 @@ class SurveyTab(QWidget):
         """Show self.survey: used at start and after a new plan or an opened file."""
         s = self.survey
         hm.set_ap_names(s.ap_names)  # this survey's AP names, and nobody else's
-        for box in (self.level_spin, self.radius_spin):
+        for box in (self.level_spin, self.radius_spin, self.gap_spin):
             box.blockSignals(True)
         self.level_spin.setValue(s.level_dbm)
+        self.gap_spin.setValue(s.sticky_gap_db)
         self._set_radius_spin()
-        for box in (self.level_spin, self.radius_spin):
+        for box in (self.level_spin, self.radius_spin, self.gap_spin):
             box.blockSignals(False)
         self._rebuild_choices()
         self._drop_comparison()  # a comparison belongs to the survey it was made for
@@ -573,6 +663,24 @@ class SurveyTab(QWidget):
                 self.key_box.setCurrentIndex(i)
         self.key_box.setVisible(kind in (hm.NETWORK, hm.AP))
         self.ap_hint.setVisible(kind in (hm.SECOND, hm.AP_COUNT, hm.OVERLAP))
+        self.active_hint.setVisible(kind in hm.ACTIVE_KINDS)
+        text = ACTIVE_ASSUMPTION
+        if kind == hm.CONNECTED:
+            est = sum(
+                1
+                for p in self.survey.points
+                if survey_active.connected_dbm(p) is not None
+                and (p.active.start.rssi_estimated or p.active.end.rssi_estimated)
+            )
+            if est:
+                text += (
+                    " 1 point uses a signal Windows estimated."
+                    if est == 1
+                    else f" {est} points use a signal Windows estimated."
+                )
+        elif kind == hm.LATENCY:
+            text += " A point where any connect failed is in the top band."
+        self.active_hint.setText(text)
         self.layer_box.setToolTip(
             "A Difference layer needs a comparison (Compare with...)" if self.other is None else ""
         )
@@ -590,7 +698,7 @@ class SurveyTab(QWidget):
         if self._diff_kind() is not None:
             kind = hm.STRONGEST  # the view's own layer is not used while a difference shows
         key = self.key_box.currentData() if kind in (hm.NETWORK, hm.AP) else ""
-        return hm.LayerSpec(kind, key or "", self.survey.level_dbm)
+        return hm.LayerSpec(kind, key or "", self.survey.level_dbm, self.survey.sticky_gap_db)
 
     def _apply_spec(self) -> None:
         diff = self._diff_kind()
@@ -778,6 +886,11 @@ class SurveyTab(QWidget):
             # a measurement that timed out may still be scanning: never run two at once
             self.say("The previous scan has not finished yet. Wait a moment and click again.")
             return False
+        try:
+            target = self.latency_target()
+        except survey_latency.TargetError as exc:
+            self.say(f"The latency test is on but cannot run: {exc}")
+            return False
         epoch = self._clock()  # the scan is requested after this moment
         self._token += 1
         token = self._token
@@ -788,18 +901,44 @@ class SurveyTab(QWidget):
         self.say("Measuring. Stand still until this finishes.")
         self._update_buttons()
         self._thread = threading.Thread(
-            target=self._work, args=(token, epoch, x / ppm, y / ppm), daemon=True
+            target=self._work, args=(token, epoch, x / ppm, y / ppm, target), daemon=True
         )
         self._thread.start()
         self._timer.start()
         return True
 
-    def _work(self, token: int, epoch: float, x_m: float, y_m: float) -> None:
+    def _link(self, x_m: float, y_m: float) -> sm.Link | None:
+        """The connection right now, or None if it cannot be read or kept (the point then has
+        no active data, and is not measured on the active layers)."""
+        if self.conn_fn is None:
+            return None
         try:
+            return survey_measure.link_from_sample(self.conn_fn(x_m, y_m))
+        except (WlanError, ValueError):
+            return None
+
+    def _work(
+        self,
+        token: int,
+        epoch: float,
+        x_m: float,
+        y_m: float,
+        target: survey_latency.Target | None = None,
+    ) -> None:
+        try:
+            start = self._link(x_m, y_m)  # just before the scan
             got = survey_measure.measure(
                 lambda: self.scan_fn(epoch, x_m, y_m), epoch, should_stop=self._stop.is_set
             )
-            self._results.put((token, "ok", got))
+            latency = None
+            if target is not None:
+                kw = {} if self.latency_connector is None else {"connector": self.latency_connector}
+                latency = survey_latency.run_latency(target, should_stop=self._stop.is_set, **kw)
+            end = self._link(x_m, y_m)  # just after everything
+            active = None if start is None or end is None else sm.Active(start, end, latency)
+            self._results.put((token, "ok", got, active))
+        except survey_latency.LatencyStopped:
+            self._results.put((token, "refused", "The measurement was stopped."))
         except WlanError as exc:
             self._results.put((token, "wlan", exc.kind, str(exc)))
         except survey_measure.MeasureError as exc:
@@ -841,13 +980,15 @@ class SurveyTab(QWidget):
         kind = item[1]
         if kind == "ok":
             got: survey_measure.Measurement = item[2]
+            active: sm.Active | None = item[3]
             point = sm.Point(
                 pending["x"], pending["y"], pending["epoch"], got.readings,
-                got.ignored_old, got.age_unknown,
+                got.ignored_old, got.age_unknown, active,
             )  # fmt: skip
             self.survey.add_point(point)
             self._after_points_changed()
             text = f"Point {len(self.survey.points)} recorded: {len(got.readings)} access points."
+            text += self._active_text(point)
             if got.ignored_old:
                 text += f" {got.ignored_old} older cached entries were ignored."
             if got.age_unknown:
@@ -859,6 +1000,35 @@ class SurveyTab(QWidget):
             self.say(item[3], location_button=item[2] == "access_denied")
         else:
             self.say(item[2])
+
+    def _active_text(self, point: sm.Point) -> str:
+        """What the active part of a new point says, for the message line. No names, no
+        addresses and never the test target."""
+        a = point.active
+        if a is None:
+            return " No connection data was recorded." if self.conn_fn is not None else ""
+        text = " Not connected." if not a.start.connected and not a.end.connected else ""
+        if a.dropped:
+            text += " The connection changed during the point."
+        if a.roamed:
+            text += " It roamed during the point."
+        if a.latency is not None:
+            lat = a.latency
+            if lat.median_ms is None:
+                text += f" Latency: none of {lat.attempts} connects succeeded."
+            else:
+                text += (
+                    f" Latency: median {lat.median_ms:.0f} ms, {lat.failed} of "
+                    f"{lat.attempts} failed."
+                )
+        if survey_active.connected_dbm(point) is not None and (
+            a.start.rssi_estimated or a.end.rssi_estimated
+        ):
+            text += " The signal is estimated by Windows from the link quality."
+        st = survey_active.sticky_at(point, self.survey.sticky_gap_db)
+        if st.state == survey_active.FLAGGED and st.gap_db is not None:
+            text += f" Stayed on a weaker AP: {st.gap_db:g} dB below the strongest."
+        return text
 
     def _after_points_changed(self) -> None:
         self.results.survey_changed()

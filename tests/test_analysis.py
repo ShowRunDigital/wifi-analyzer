@@ -474,9 +474,11 @@ class TokenAndSnapshot(unittest.TestCase):
 
 
 def drop_planning(doc):
-    """An older schema has none of the planning fields (schema 4)."""
-    for key in ("walls", "virtual_aps", "wall_losses", "exponent_n"):
+    """An older schema has none of the planning fields (schema 4) nor the active ones (5)."""
+    for key in ("walls", "virtual_aps", "wall_losses", "exponent_n", "sticky_gap_db"):
         doc.pop(key, None)
+    for p in doc["points"]:
+        p.pop("active", None)
 
 
 class FileSchemaTests(unittest.TestCase):
@@ -518,7 +520,8 @@ class FileSchemaTests(unittest.TestCase):
         del doc["requirement"], doc["ap_names"], doc["ap_positions"]
         drop_planning(doc)
         back = survey_file.loads(json.dumps(doc))
-        self.assertEqual(back.points, s.points)
+        # an old file has no active data: the points are the same without it
+        self.assertEqual(back.points, [replace(p, active=None) for p in s.points])
         self.assertEqual(back.level_dbm, s.level_dbm)
 
     def refuse(self, fn, why):

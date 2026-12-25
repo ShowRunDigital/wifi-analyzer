@@ -1,14 +1,17 @@
 # wifi-analyzer
 
 A Windows 11 Wi-Fi analyzer, built to help improve Cisco wireless performance.
-This is **step 3** (0.7.0): a read-only scanner and connection monitor, a floor-plan walk
+This is **step 3** (0.8.0): a read-only scanner and connection monitor, a floor-plan walk
 survey with heatmaps, requirement results, findings, an AP inventory and a PDF report, a
-comparison of two walks of one plan, estimated AP positions and (new) predictive planning:
-walls and virtual APs on the plan, with a clearly marked prediction of the coverage, and (new)
-a **Controller** tab that reads Cisco 9800 AP data, read-only, and sets it beside what the
-laptop hears. Monitor-mode capture is not built.
+comparison of two walks of one plan, estimated AP positions, predictive planning (walls and
+virtual APs on the plan, with a clearly marked prediction of the coverage), a **Controller**
+tab that reads Cisco 9800 AP data, read-only, and sets it beside what the laptop hears, and
+(new) an active survey: the connection at each point, an optional latency test and
+sticky-client detection. Monitor-mode capture is not built.
 
-It only reads and scans. It never connects, disconnects or changes Wi-Fi profiles.
+It only reads and scans. It never connects, disconnects or changes Wi-Fi profiles. The one
+thing it can send is the optional latency test of the survey (off by default), which opens
+short TCP connections to a server you name and sends nothing over them.
 
 ## What it does
 
@@ -99,7 +102,7 @@ WiFiAnalyzer.exe --self-test  no window shown: check parsing, export, heatmaps, 
 WiFiAnalyzer.exe --self-test --report result.txt   also write the result to a file
 WiFiAnalyzer.exe --screenshots DIR   render each tab, the survey Results page and the
                                      survey comparison and the planning mode (light and dark)
-                                     to PNG in DIR, then exit (16 files and info.txt)
+                                     to PNG in DIR, then exit (20 files and info.txt)
 WiFiAnalyzer.exe --help
 ```
 
@@ -262,12 +265,66 @@ Licences: PySide6 and Qt are used under the GPL-3.0, like this project. See
   `AP name n`; virtual AP names become `masked (n)`) everywhere in the report (off by default). **Masking does not cover** any text
   inside the floor-plan picture, the times of the points or the size of the plan. The report is
   written from the result you see and only if that result matches the survey as it is now.
-- The survey file is schema 4 (0.5.0 added `ap_positions`; 0.6.0 adds the planning fields
-  `walls`, `virtual_aps`, `wall_losses` and `exponent_n`); schema 1 to 3 files still open (a
+- The survey file is schema 5 (0.5.0 added `ap_positions`; 0.6.0 the planning fields
+  `walls`, `virtual_aps`, `wall_losses` and `exponent_n`; 0.8.0 each point's `active` data and
+  `sticky_gap_db`); schema 1 to 4 files still open (a
   schema 1 pass level becomes a Custom requirement) and a file from a newer version is
   refused with a message. A survey file is untrusted input: every planning field is checked
   for type, range and finiteness, at most 400 walls and 32 virtual APs are accepted (more is
   refused, never cut off), and unknown fields are refused.
+
+## Active survey (0.8.0)
+
+Besides what the laptop hears, every point records what it was connected to. All numbers and
+rules here are this project's own choices, not a standard or a vendor's figures.
+
+- **The connection at each point**: the network name, the AP (BSSID), the signal and the link
+  rates, read just before the scan and just after everything finished (only these two instants
+  are known, so a drop and a return in between is not seen). The link rate unit is unverified,
+  as everywhere else. Whether it **roamed** (a different AP at the end) or **dropped** (connected
+  at one instant and not at the other) is recorded. Not connected is recorded as such, never as
+  a signal value. A point with no active data (an older file, or the connection could not be
+  read) is "not measured".
+- **Latency (optional, off by default)**: tick "Latency test" and type a host and a port. At
+  every point the program opens 5 short TCP connections to it, one after another, each with a
+  2 s hard timeout, on the measurement's worker thread (never the UI thread), and closes each at
+  once. It sends nothing and reads nothing; no ICMP and no subprocess. The result is the median
+  and worst of the connects that worked and the number that failed. Name resolution is inside
+  the connect and its time is not covered by the timeout; the measurement is dropped after 60 s
+  and a run stops when the window closes. **The host and the port live only in the entry fields
+  in memory**: they are not in the survey file, the report, any export, the settings, an error
+  message or a log. Enter them again after a restart.
+- **Stayed on a weaker AP**: a point is flagged when the strongest radio of the SAME network
+  name AND the SAME band in the same scan is at least the gap (default 10 dB, editable, saved in
+  the survey) stronger than the connected radio, using the connected radio's signal from that
+  same scan. Other bands are never compared (2.4 GHz is normally heard stronger than 5 GHz, so
+  that would flag healthy clients); a stronger radio of the network on another band is only
+  listed as a note. A signal Windows estimated from the link quality is marked everywhere and
+  never decides a flag (both signals compared come from the scan). A point
+  is **not judged, never flagged**, when that would rest on uncertain data: the connected radio
+  was not heard in the scan (the connection query is another source and another moment), the
+  connection roamed or dropped during the point, the network name is hidden or the connected
+  radio's band is unknown.
+- **Layers**: Connected signal (the weaker of the start and the end, only when connected at
+  both), Latency (the median of a point where every connect worked; a point where ANY connect
+  failed, even one of five, is put in the top band whatever its median, so it is never shown
+  better than it behaved. That class is a value far above any real time, which is at most 10 s
+  because a slower connect counts as failed; the screens say "connect failures", never a time) and Stayed on a weaker AP (the gap
+  in dB, hatched from the threshold). A point with no value on a layer is left out and its ring
+  is hollow: unmeasured is unmeasured, never zero. A cell with several points shows the worst
+  of them, as on every layer. Latency bands (below 20, 20, 50, 150 ms) are project choices.
+- **Results and report**: the Results page has an Active tests tab and the PDF has an "Active
+  measurements" section, both apart from the requirement verdicts and changing none of them.
+  Masking covers the network names, BSSIDs and AP names in that section too, including a
+  connected network that no scan heard.
+- **Points CSV** gains the columns `active_measured`, `link_connected`, `link_ssid`,
+  `link_bssid`, `link_rssi_dbm`, `link_rssi_estimated`, `link_rx_rate_kbps_unit_unverified`,
+  `link_tx_rate_kbps_unit_unverified` (the link at the start of the point), `roamed`, `dropped`,
+  `latency_attempts`, `latency_failed`, `latency_median_ms`, `latency_worst_ms`,
+  `weaker_ap_state` and `weaker_ap_gap_db`. Blank means not measured.
+- **Not verified**: none of this has run on a real adapter. The connection query and the scan
+  are two different Windows calls; how close their signal values are has not been observed.
+  `--demo` simulates the connection and the test server, and never touches a network.
 
 ## Comparing two walks and AP positions
 
@@ -521,6 +578,10 @@ following as untested until someone runs it:
   Windows really returns cached entries older than a requested scan, and how often, has
   not been observed on hardware.
 - The survey on a real adapter, with a real floor plan, on Windows 11, has not been run.
+- **0.8.0 active survey**: the 10 dB gap, the 5 connects, the 2 s timeout and the latency bands
+  are project choices. Nothing here has run on a real adapter, a real network or against a real
+  server (the tests use a loopback listener and stubs); the demo's roams, drops and latencies
+  are made up.
 - **0.7.0 controller data: nothing has been run against a real controller.** The paths and field
   names come from the IOS XE 17.12.1 YANG files; the real JSON shape, the spelling of the
   enumeration values as sent, the unit of `chan-width`, which privilege level is needed and the

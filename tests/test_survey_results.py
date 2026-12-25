@@ -98,8 +98,10 @@ class ShowResultsTests(ResultsCase):
         doc = json.loads(survey_file.dumps(syn.demo_survey()))
         doc["schema"] = 1
         del doc["requirement"], doc["ap_names"], doc["ap_positions"]
-        for key in ("walls", "virtual_aps", "wall_losses", "exponent_n"):
-            del doc[key]  # schema 4
+        for key in ("walls", "virtual_aps", "wall_losses", "exponent_n", "sticky_gap_db"):
+            del doc[key]  # schema 4 and 5
+        for p in doc["points"]:
+            p.pop("active", None)
         doc["level_dbm"] = -71
         path = self.dir / "old.wfsurvey"
         path.write_text(json.dumps(doc), encoding="utf-8")

@@ -20,7 +20,7 @@ def step_block(workflow: str, name: str) -> str:
 
 class RepoFilesTests(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(wifi_analyzer.__version__, "0.7.0")
+        self.assertEqual(wifi_analyzer.__version__, "0.8.0")
 
     def test_survey_files_are_git_ignored_and_the_readme_warns(self):
         lines = (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
@@ -74,7 +74,9 @@ class RepoFilesTests(unittest.TestCase):
             "no restconf",
         ):
             self.assertIn(needle, section)
-        self.assertIn("16 files", readme)
+        shots = 2 * (len(ui.TAB_NAMES) + len(ui.EXTRA_SHOTS))  # what --screenshots writes
+        self.assertEqual(shots, 20)
+        self.assertIn(f"{shots} files", readme)
 
     def test_guard_finds_a_step_without_the_timeout(self):
         wf = "      - name: One\n        run: x\n      - name: Two\n        timeout-minutes: 3\n"

@@ -251,7 +251,10 @@ def _ring_order(spec: hm.LayerSpec, values: list[float], n: int) -> list[int]:
     if len(values) < n:
         return list(range(n))
     sign = 1.0 if hm.higher_is_better(spec) else -1.0
-    return sorted(range(n), key=lambda i: (-sign * values[i], i))
+    # a point with nothing measured on an active layer (NaN) is painted first, under the rest
+    return sorted(
+        range(n), key=lambda i: (-sign * values[i] if not math.isnan(values[i]) else -math.inf, i)
+    )
 
 
 def nice_length(max_metres: float) -> float:
@@ -355,7 +358,11 @@ def paint_scene(
         pt = survey.points[i]
         sx, sy = vp.to_screen(pt.x, pt.y)
         known = i < len(values)  # not yet while a big heatmap is being calculated
-        hollow = known and hm.LAYERS[spec.kind].signal and values[i] <= sm.NOT_HEARD_DBM
+        # hollow: not heard (a passive dBm layer) or nothing measured here (an active layer)
+        hollow = known and (
+            math.isnan(values[i])
+            or (spec.kind in hm.NOT_HEARD_KINDS and values[i] <= sm.NOT_HEARD_DBM)
+        )
         fill = (
             style.paper
             if hollow or not known
@@ -547,6 +554,8 @@ def paint_legend(
         title = f"{info.title}: {spec.key} ({unit})"
     elif spec.kind in (hm.AP_COUNT, hm.OVERLAP):
         title += f", level {spec.level_dbm} dBm"
+    elif spec.kind == hm.STICKY:
+        title += f", flagged from {spec.gap_db:g} dB"
     p.drawText(QPointF(x0, y0 + fm.ascent()), title)
 
     # One swatch per band, composited exactly like the map: paper, then the ramp colour at
@@ -574,17 +583,19 @@ def paint_legend(
     kx = x0 + hm.N_BANDS * sw_w + 24
     ky = y0 + 2
     p.setPen(style.ink)
-    if info.signal:
+    if info.signal or spec.kind == hm.STICKY:
         sw = QRectF(kx, ky, 22, 14)
         p.fillRect(sw, style.paper)
         p.fillRect(sw, QBrush(_hatch_tile(style.paper_ink)))
         p.setPen(QPen(style.muted, 1))
         p.drawRect(sw)
         p.setPen(style.ink)
-        p.drawText(
-            QPointF(kx + 30, ky + fm.ascent()),
-            f"Hatched: below the pass level, {spec.level_dbm} dBm",
+        key = (
+            f"Hatched: stayed on a weaker AP, {spec.gap_db:g} dB or more"
+            if spec.kind == hm.STICKY
+            else f"Hatched: below the pass level, {spec.level_dbm} dBm"
         )
+        p.drawText(QPointF(kx + 30, ky + fm.ascent()), key)
     ky += fm.height() + 6
     sw = QRectF(kx, ky, 22, 14)
     p.fillRect(sw, style.surface)  # unpainted: nothing on it, so it is the legend's own ground
@@ -597,7 +608,8 @@ def paint_legend(
     ky += fm.height() + 6
     p.drawText(
         QPointF(kx, ky + fm.ascent()),
-        "Rings are measured points; hollow means not heard there",
+        "Rings are measured points; hollow means "
+        + ("nothing measured there" if spec.kind in hm.ACTIVE_KINDS else "not heard there"),
     )
 
 

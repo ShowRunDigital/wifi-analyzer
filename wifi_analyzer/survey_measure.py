@@ -21,7 +21,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from . import parse
-from .survey_model import MAX_SSID_CHARS, Reading
+from .monitor import ConnectionSample
+from .survey_model import _BSSID_RE, MAX_RSSI, MAX_SSID_CHARS, MIN_RSSI, Link, Reading
 from .wlan_api import WlanError
 
 FILETIME_EPOCH_OFFSET = 116_444_736_000_000_000  # 100 ns ticks from 1601 to 1970
@@ -83,6 +84,36 @@ def readings_from_records(
             best[rec.bssid] = reading
     readings = tuple(sorted(best.values(), key=lambda r: (-r.rssi_dbm, r.bssid)))
     return Measurement(readings, ignored, unknown)
+
+
+def link_from_sample(sample: ConnectionSample) -> Link:
+    """The connection at one instant, as a survey Link. Not connected carries nothing else.
+    The link rates keep Windows' own numbers (their unit is UNVERIFIED, assumed kbps).
+    Raises ValueError if the sample cannot be kept as a valid record (no usable address or
+    time); the caller then records no active data for the point, not a guess."""
+    if not 0.0 <= sample.time <= 4_102_444_800.0:
+        raise ValueError("the connection sample has no usable time")
+    if not sample.connected:
+        return Link(sample.time, False)
+    if sample.bssid is None or not _BSSID_RE.fullmatch(sample.bssid):
+        raise ValueError("the connected AP has no usable address")
+    rssi = sample.rssi_dbm
+    if rssi is not None and not MIN_RSSI <= rssi <= MAX_RSSI:
+        rssi = None  # never keep a value the file would refuse
+    rx, tx = (
+        v if v is not None and 0 <= v <= 2**32 - 1 else None
+        for v in (sample.rx_kbps, sample.tx_kbps)
+    )
+    return Link(
+        time=sample.time,
+        connected=True,
+        ssid=parse.sanitize_text(sample.ssid)[:MAX_SSID_CHARS],
+        bssid=sample.bssid,
+        rssi_dbm=rssi,
+        rssi_estimated=sample.rssi_estimated,
+        rx_kbps=rx,
+        tx_kbps=tx,
+    )
 
 
 def measure(
