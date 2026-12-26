@@ -15,14 +15,29 @@ short TCP connections to a server you name and sends nothing over them.
 
 ## What it does
 
-- **Networks**: nearby SSIDs with BSSID, signal (dBm), channel, band
-  (2.4/5/6 GHz), channel width (when the beacon says), station count and channel
-  utilisation (when the AP sends a BSS Load element) and PHY type. Click a
-  heading to sort. Hidden networks show as `<hidden>`.
+The window has a **side menu** on the left (Networks, Channels, Connection, Survey, Controller;
+Ctrl+1 to Ctrl+5, or the arrow keys once an entry has the focus) and a header with the page
+title, the scan status and **Scan now**. In a window narrower than 1128 px the menu moves,
+as icons, into the header (the names stay as tooltips), so the page keeps the full width. The colours, button, input, table and tab styles
+come from one theme module (`theme.py`) and follow the Windows light or dark setting, also
+while the program runs. Text is held to a 4.5:1 contrast ratio in both themes.
+
+- **Networks**: nearby SSIDs with signal (dBm, as a number and a bar), channel, band
+  (2.4/5/6 GHz), channel utilisation and station count (when the AP sends a BSS Load
+  element) and standard (PHY type). Click a heading to sort (strongest signal first to
+  begin with). Filter by name or by address (BSSID, with or without the `:`), and with the
+  All / 2.4 GHz / 5 GHz / 6 GHz buttons. The **selected radio** panel on the right shows
+  the BSSID, signal, channel, band, width, standard, channel use and clients of the row you
+  chose; the choice is kept across scans by BSSID. In a narrow window the table drops the
+  Standard, then Clients, then Util % columns (the panel still shows them). **Export CSV**
+  always saves every network of the last scan, not only the rows the filter shows (its tooltip
+  says so while a filter is on). Hidden networks show as `<hidden>`.
 - **Channels**: an overlap graph per band, with labelled axes. A dashed outline
   means the beacon did not report a width, so 20 MHz is drawn.
-- **Connection**: a card above the tabs always shows the current network, signal,
-  channel, band and link rates, polled every 2 seconds. The Connection tab adds a
+- **Connection**: cards at the top of the Networks, Channels and Connection pages show the
+  current network, signal, channel, band and link rates (labelled "Unit unverified"), polled
+  every 2 seconds; they say "Waiting for data", "Not connected" (with the reason Windows gave)
+  or "No connection data" instead of showing blanks. The Connection page adds a
   signal-over-time graph (last 5 minutes) and a log of roams (BSSID change),
   disconnects and reconnects.
 - **Survey**: load a floor plan (PNG, JPG or BMP) or use a blank grid, set the scale by
@@ -100,7 +115,7 @@ WiFiAnalyzer.exe --self-test  no window shown: check parsing, export, heatmaps, 
                               temporary folder and read back) and that the main window builds
                               with its icon, on synthetic data; exit 0 or 1
 WiFiAnalyzer.exe --self-test --report result.txt   also write the result to a file
-WiFiAnalyzer.exe --screenshots DIR   render each tab, the survey Results page and the
+WiFiAnalyzer.exe --screenshots DIR   render each page, the survey Results page and the
                                      survey comparison and the planning mode (light and dark)
                                      to PNG in DIR, then exit (20 files and info.txt)
 WiFiAnalyzer.exe --help
@@ -123,7 +138,7 @@ python -B -m wifi_analyzer --self-test
 ruff check wifi_analyzer tests tools wifi_analyzer_app.py
 ruff format --check wifi_analyzer tests tools wifi_analyzer_app.py
 python -m wifi_analyzer --demo
-python -m wifi_analyzer --screenshots out    # PNGs of every tab
+python -m wifi_analyzer --screenshots out    # PNGs of every page
 python tools/make_icon.py --check            # the committed icon matches its generator
 ```
 
@@ -149,7 +164,8 @@ Layout:
 | `apnames.py` | the BSSID-to-name CSV import, validated as untrusted input (no Qt) |
 | `synthetic.py` | byte-buffer builders and the demo source |
 | `selftest.py` | the `--self-test` checks |
-| `ui.py` | the Qt main window, table model, connection card, screenshots |
+| `ui.py` | the Qt main window, the Networks table model, filter and delegate, screenshots |
+| `shell.py` | the side menu, the icons (drawn in code), the summary cards and the selected-radio panel (Qt) |
 | `graphs.py` | the two custom-painted graphs; colours read from the palette |
 | `survey_results.py` | the Results page of the Survey tab (Qt) |
 | `report.py` | the PDF report, drawn with QPdfWriter as plain text (Qt) |
@@ -166,10 +182,10 @@ Layout:
 | `controller_capture.py` | the sanitised capture file: save and load (no Qt) |
 | `controller_runner.py` | runs one fetch at a time on a worker thread, drops stale results (no Qt) |
 | `controller_ui.py` | the Controller tab (Qt) |
-| `theme.py` | palette-driven colours (light and dark) and signal status colours |
+| `theme.py` | the colour tokens (light and dark), the palettes and the application stylesheet built from them, the contrast checks, the signal status colours |
 | `assets/app.ico` | the app icon, made by `tools/make_icon.py` |
 
-Only `ui.py`, `graphs.py`, `theme.py`, `survey_ui.py`, `survey_view.py`, `survey_results.py`,
+Only `ui.py`, `shell.py`, `graphs.py`, `theme.py`, `survey_ui.py`, `survey_view.py`, `survey_results.py`,
 `survey_compare_view.py`, `controller_ui.py` and `report.py` import PySide6.
 
 PyInstaller (6.22.3) is used only in CI (`.github/workflows/build.yml`), which
@@ -582,6 +598,11 @@ following as untested until someone runs it:
   are project choices. Nothing here has run on a real adapter, a real network or against a real
   server (the tests use a loopback listener and stubs); the demo's roams, drops and latencies
   are made up.
+- **Side menu and theme (UI stage 1)**: seen only on the offscreen platform, which draws with Qt's
+  Fusion style. The program now sets Fusion itself on every platform, so the look on Windows 11
+  should match the screenshots, but that has not been looked at on a real Windows 11 screen
+  (fonts, high-DPI scaling, the window frame's own light or dark title bar and live switching
+  when Windows changes mode are unchecked).
 - **0.7.0 controller data: nothing has been run against a real controller.** The paths and field
   names come from the IOS XE 17.12.1 YANG files; the real JSON shape, the spelling of the
   enumeration values as sent, the unit of `chan-width`, which privilege level is needed and the

@@ -68,6 +68,7 @@ class NoQtTests(unittest.TestCase):
         files = sorted(PKG.glob("*.py"))
         allowed = {
             "ui.py",
+            "shell.py",
             "graphs.py",
             "theme.py",
             "survey_ui.py",

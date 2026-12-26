@@ -1061,13 +1061,49 @@ class SmallWindowTests(DemoMapCase):
                 )
 
     def test_a_short_window_gives_the_legend_a_scroll_and_a_tall_one_the_whole_legend(self):
+        # Since the shell (#34) the Survey page has no summary cards, so 960x640 has room for
+        # the whole legend. The three guarantees are therefore each made to happen on purpose.
         small = self.tab_for("measure", self.SIZES[0])
         need = sv.legend_content_height(small.legend.font())
-        self.assertLess(small.legend.height(), need)  # short: scrolls
-        self.assertGreater(small.legend.verticalScrollBar().maximum(), 0)
+        self.assertEqual(small.legend.height(), need)  # it fits: all of it shows
+        self.assertEqual(small.legend.verticalScrollBar().maximum(), 0)
         tall = self.tab_for("measure", (1120, 900))
         self.assertEqual(tall.legend.height(), need)  # room: all of it shows
         self.assertEqual(tall.legend.verticalScrollBar().maximum(), 0)
+
+    def test_a_legend_that_does_not_fit_scrolls_and_keeps_its_floor_with_the_map_whole(self):
+        for forced in ("bigger text", "map first"):
+            with self.subTest(forced=forced):
+                win, tab = self.window(self.SIZES[0])
+                legend = tab.legend
+                if forced == "bigger text":  # a legend far taller than the room left for it
+                    big = QFont(legend.font())
+                    big.setPointSizeF(big.pointSizeF() * 4)
+                    legend.setFont(big)
+                    settle()
+                    need = sv.legend_content_height(legend.font())
+                    self.assertLess(legend.height(), need)  # short of its need: scrolls
+                    self.assertGreater(legend.height(), 44)  # and shows more than the floor
+                else:  # the map is owed more room than the legend leaves: only the floor shows
+                    with mock.patch.object(sv, "VIEW_FIRST", 2000):
+                        legend.balance()
+                        settle()
+                        need = sv.legend_content_height(legend.font())
+                        self.assertEqual(legend.height(), 44)
+                        self.assertLess(legend.height(), need)
+                        self.assertGreater(legend.verticalScrollBar().maximum(), 0)
+                        self.assertEqual(self.failures(win, tab, self.SIZES[0]), [], forced)
+                        self.assertGreater(tab.view.vp.zoom, 0.1)
+                        # nothing is lost: what does not show is a scroll away
+                        bar = legend.verticalScrollBar()
+                        self.assertGreaterEqual(legend.viewport().height() + bar.maximum(), need)
+                        continue
+                bar = legend.verticalScrollBar()
+                self.assertGreater(bar.maximum(), 0)
+                self.assertGreaterEqual(legend.viewport().height() + bar.maximum(), need)
+                self.assertGreaterEqual(legend.height(), 44)
+                self.assertEqual(self.failures(win, tab, self.SIZES[0]), [], forced)
+                self.assertGreater(tab.view.vp.zoom, 0.1)
 
     def test_the_note_sits_beside_the_banner_at_960_and_still_says_the_same(self):
         tab = self.planning(self.SIZES[0])
